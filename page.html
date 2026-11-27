@@ -61,7 +61,7 @@ tr:hover td{background:#1c2129}
 <div class="panel"><h2>Top peers</h2><table id="peers"><thead><tr><th class="sortable" data-key="peer">peer</th><th class="sortable num" data-key="reads">reads</th><th class="sortable num" data-key="writes">writes</th><th class="sortable num" data-key="other">other</th><th class="sortable num" data-key="total">total</th><th class="sortable" data-key="last">last seen</th></tr></thead><tbody></tbody></table></div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
 <div class="panel"><h2>RPC types (all time)</h2><table id="rpc"><thead><tr><th>rpc</th><th class="num">count</th><th class="num">avg</th><th class="num">max</th><th></th></tr></thead><tbody></tbody></table></div>
-<div class="panel"><h2>Other log events (all time)</h2><table id="events"><thead><tr><th>level</th><th>event</th><th class="num">count</th><th>last seen</th></tr></thead><tbody></tbody></table></div>
+<div class="panel"><h2>Other log events (all time) <span id="clear-events" class="dismissall" style="float:right;margin-right:4px">clear all</span></h2><table id="events"><thead><tr><th>level</th><th>event</th><th class="num">count</th><th>last seen</th><th></th></tr></thead><tbody></tbody></table></div>
 </div>
 <div class="sub" id="foot"></div>
 <script>
@@ -208,10 +208,28 @@ function render(d){
  $('rpc').querySelector('tbody').innerHTML=d.rpc.map(r=>{
    const t=r.count,w=Math.min(100,100*t/Math.max(1,d.rpc[0].count));
    return `<tr><td>${esc(r.rpc)}</td><td class="num">${fmt(r.count)}</td><td class="num">${(r.avg*1000).toFixed(0)}ms</td><td class="num">${r.max>=10?(r.max).toFixed(1)+'s':(r.max*1000).toFixed(0)+'ms'}</td><td style="width:30%"><div class="bar" style="width:${w}%"></div></td></tr>`}).join('');
- // events
+ // events (dismissable)
  $('events').querySelector('tbody').innerHTML=d.events.map(e=>{
    const cls=e.level==='error'?'err':e.level==='warn'?'warn':'';
-   return `<tr><td class="${cls}">${esc(e.level)}</td><td title="${esc(e.logger)}">${esc(e.msg)}</td><td class="num">${fmt(e.count)}</td><td>${esc(e.last_seen)}</td></tr>`}).join('');
+   const eid=encodeURIComponent(JSON.stringify([e.level,e.logger,e.msg]));
+   return `<tr><td class="${cls}">${esc(e.level)}</td><td title="${esc(e.logger)}">${esc(e.msg)}</td><td class="num">${fmt(e.count)}</td><td>${esc(e.last_seen)}</td><td style="width:1%"><span class="dismiss" style="float:none" data-eid="${eid}">&#10005;</span></td></tr>`}).join('')||'<tr><td colspan="5" style="color:var(--dim);font-size:12px;padding:8px">no log events — cleared or quiet node</td></tr>';
+  $('events').querySelectorAll('.dismiss').forEach(el=>el.onclick=async()=>{
+   el.style.pointerEvents='none';
+   try{
+    const [level,logger,msg]=JSON.parse(decodeURIComponent(el.dataset.eid));
+    const r=await fetch((window.BASE||'')+'/api/events/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[{level:level,logger:logger,msg:msg}]})});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    el.closest('tr').remove();
+   }catch(e){el.style.pointerEvents='';alert('dismiss failed: '+e.message);}
+  });
+  const ce=$('clear-events');
+  if(ce) ce.onclick=async()=>{
+   try{
+    const r=await fetch((window.BASE||'')+'/api/events/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({all:true})});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    $('events').querySelector('tbody').innerHTML='<tr><td colspan="5" style="color:var(--dim);font-size:12px;padding:8px">no log events — cleared or quiet node</td></tr>';
+   }catch(e){alert('clear failed: '+e.message);}
+  };
  $('foot').textContent=`monitor uptime ${Math.round(+s.monitor_uptime/60)} min · ${fmt(+s.lines_total)} lines parsed (${s.bad_lines} bad) · dashboard auto-refreshes every 5s · ${d.now}`;
 }
 function pval(p,k){return k==='total'?p.reads+p.writes+p.other:k==='last'?p.last_seen:p[k]}

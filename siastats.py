@@ -931,6 +931,36 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": repr(e)}, 400)
                 return
             self._json({"ok": True, "dismissed": n})
+        elif self.path == "/api/events/dismiss":
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                req = json.loads(self.rfile.read(length) or b"{}")
+                db = sqlite3.connect(DB_PATH, timeout=30)
+                cur = db.cursor()
+                if isinstance(req, dict) and req.get("all"):
+                    cur.execute("DELETE FROM events")
+                    n = cur.rowcount
+                elif (isinstance(req, dict) and isinstance(req.get("ids"), list)
+                      and req["ids"] and len(req["ids"]) <= 100
+                      and all(isinstance(i, dict)
+                              and isinstance(i.get("level"), str)
+                              and isinstance(i.get("logger"), str)
+                              and isinstance(i.get("msg"), str)
+                              and all(len(i[k]) <= 200 for k in ("level", "logger", "msg"))
+                              for i in req["ids"])):
+                    cur.executemany(
+                        "DELETE FROM events WHERE level=? AND logger=? AND msg=?",
+                        [(i["level"], i["logger"], i["msg"]) for i in req["ids"]])
+                    n = len(req["ids"])
+                else:
+                    raise ValueError('body must be {"all":true} or '
+                                     '{"ids":[{"level":..,"logger":..,"msg":..}]}')
+                db.commit()
+                db.close()
+            except Exception as e:
+                self._json({"error": repr(e)}, 400)
+                return
+            self._json({"ok": True, "dismissed": n})
         elif self.path == "/api/alerts/dismiss":
             try:
                 length = int(self.headers.get("Content-Length", 0))

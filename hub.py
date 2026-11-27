@@ -153,13 +153,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
-        supported = False
         suffix = None
-        for ep in ("/api/alerts/dismiss", "/api/notable/dismiss"):
+        for ep in ("/api/alerts/dismiss", "/api/notable/dismiss", "/api/events/dismiss"):
             if path.startswith("/n/") and path.endswith(ep):
                 suffix = ep
-                supported = True
-        if supported:
+        if suffix:
             nid = path[len("/n/"):-len(suffix)]
             node = next((n for n in NODES if n["id"] == nid), None)
             if not node:
