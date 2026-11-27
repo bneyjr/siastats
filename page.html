@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%0A%20%20%3Crect%20x%3D%224%22%20y%3D%2212%22%20width%3D%2256%22%20height%3D%2240%22%20rx%3D%2210%22%20fill%3D%22%23161b22%22%20stroke%3D%22%2358a6ff%22%20stroke-width%3D%223%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2224%22%20cy%3D%2230%22%20r%3D%223.2%22%20fill%3D%22%2358a6ff%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2240%22%20cy%3D%2230%22%20r%3D%223.2%22%20fill%3D%22%2358a6ff%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M22%2040%20q10%207%2020%200%22%20stroke%3D%22%2358a6ff%22%20stroke-width%3D%223%22%20fill%3D%22none%22%20stroke-linecap%3D%22round%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2248%22%20cy%3D%2220%22%20r%3D%223%22%20fill%3D%22%233fb950%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2248%22%20cy%3D%2220%22%20r%3D%221.2%22%20fill%3D%22%230d1117%22%2F%3E%0A%3C%2Fsvg%3E">
+<title>Sia hostd node</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#c9d1d9;--dim:#8b949e;--acc:#58a6ff;--ok:#3fb950;--err:#f85149;--warn:#d29922;}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;padding:18px}
+h1{font-size:18px;margin-bottom:2px}
+.sub{color:var(--dim);font-size:12px;margin-bottom:16px}
+.chip{display:inline-block;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;vertical-align:middle;margin-left:8px}
+.chip.live{background:#0f2e18;color:var(--ok)}
+.chip.catch{background:#33260a;color:var(--warn)}
+.chip.err{background:#3a1216;color:var(--err)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px 14px}
+.card .k{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+.card .v{font-size:22px;font-weight:700;margin-top:3px}
+.card .v small{font-size:12px;color:var(--dim);font-weight:400}
+.panel{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:14px;margin-bottom:16px}
+.panel h2{font-size:13px;text-transform:uppercase;letter-spacing:.5px;color:var(--dim);margin-bottom:10px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{color:var(--dim);text-align:left;font-weight:600;padding:4px 8px;border-bottom:1px solid var(--border);font-size:12px}
+td{padding:4px 8px;border-bottom:1px solid #21262d;white-space:nowrap}
+tr:hover td{background:#1c2129}
+.num{text-align:right}
+.err{color:var(--err)}.warn{color:var(--warn)}.ok{color:var(--ok)}
+.notable td{white-space:normal;font-size:12px}
+.notable .det{color:var(--dim);font-family:ui-monospace,monospace;font-size:11px;word-break:break-all}
+.bar-wrap{display:flex;align-items:center;gap:8px}
+.bar{height:8px;background:var(--acc);border-radius:2px;min-width:1px}
+.bar.w{background:#a371f7}
+.sortable{cursor:pointer;user-select:none}
+.sortable:hover{color:var(--acc)}
+.dismiss{float:right;cursor:pointer;color:var(--err);margin-left:10px;font-weight:700;font-size:14px;padding:1px 8px;border:1px solid var(--err);border-radius:5px;background:rgba(248,81,73,.08)}
+.dismiss:hover{background:rgba(248,81,73,.25)}
+.dismissall{font-size:11px;color:var(--err);cursor:pointer;text-decoration:underline;margin-left:12px}
+.alrow{font-size:12px;padding:2px 0}
+.progress{height:10px;background:#21262d;border-radius:5px;overflow:hidden;margin:8px 0}
+.progress>div{height:100%;background:linear-gradient(90deg,#d29922,#58a6ff)}
+#hourly{width:100%}#hourly svg{display:block}
+.legend{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 10px}
+@media(max-width:700px){.grid{grid-template-columns:repeat(2,1fr)}}
+</style></head><body>
+<div id="tabs" style="display:none"></div>
+<div id="fleet" style="display:none"></div>
+<div id="main">
+<h1><span id="node-name">Sia hostd</span> node <span id="status-chip" class="chip">...</span></h1>
+<div class="sub"><span id="hostd-info">hostd</span> &middot; last log line: <span id="last-ts">-</span> &middot; <span id="rate">-</span> lines/s &middot; log roll count: <span id="rots">-</span></div>
+<div class="progress" id="backlog-wrap" style="display:none"><div id="backlog-bar" style="width:0%"></div></div>
+<div class="grid" id="cards"></div>
+<div class="panel"><h2>RPC traffic &mdash; last 48 hours (reads blue / writes purple / other grey)</h2><div id="hourly"></div></div>
+<div class="panel"><h2>hostd state &mdash; live API <span id="api-sync" class="chip">...</span></h2><div class="grid" id="state-cards"></div><div id="alerts"></div></div>
+<div class="panel"><h2>Data-store read/write traffic &mdash; sectors per hour (reads blue / writes purple), last 48h</h2><div id="vol-charts" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px"></div>
+<table id="vol-table"><thead><tr><th>volume</th><th class="num">used sectors</th><th class="num">total</th><th class="num">full</th><th class="num">failed reads</th><th class="num">failed writes</th><th>status</th></tr></thead><tbody></tbody></table></div>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+<div class="panel"><h2>Latency distribution</h2><div id="lat"></div></div>
+<div class="panel"><h2>Recent errors, warnings &amp; events <span id="clear-notable" class="dismissall" style="float:right;margin-left:0">clear all</span></h2><table class="notable" id="notable"><thead><tr><th>time</th><th>lvl</th><th>event</th><th></th></tr></thead><tbody></tbody></table></div>
+</div>
+<div class="panel"><h2>Top peers</h2><table id="peers"><thead><tr><th class="sortable" data-key="peer">peer</th><th class="sortable num" data-key="reads">reads</th><th class="sortable num" data-key="writes">writes</th><th class="sortable num" data-key="other">other</th><th class="sortable num" data-key="total">total</th><th class="sortable" data-key="last">last seen</th></tr></thead><tbody></tbody></table></div>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+<div class="panel"><h2>RPC types (all time)</h2><table id="rpc"><thead><tr><th>rpc</th><th class="num">count</th><th class="num">avg</th><th class="num">max</th><th></th></tr></thead><tbody></tbody></table></div>
+<div class="panel"><h2>Other log events (all time)</h2><table id="events"><thead><tr><th>level</th><th>event</th><th class="num">count</th><th>last seen</th></tr></thead><tbody></tbody></table></div>
+</div>
+<div class="sub" id="foot"></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>{const d=document.createElement('div');d.textContent=s==null?'':String(s);return d.innerHTML};
+const fmt=n=>n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);
+function card(k,v){return `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`}
+let maxHour=0;
+function render(d){
+ const s=d.status;
+ // status chip
+ const chip=$('status-chip');
+ if(s.backlog_active){chip.className='chip catch';chip.textContent='catching up '+Math.min(100,Math.round(100*s.backlog_done/Math.max(1,s.backlog_total)))+'%';$('backlog-wrap').style.display='block';$('backlog-bar').style.width=Math.min(100,100*s.backlog_done/Math.max(1,s.backlog_total))+'%'}
+ else{chip.className='chip live';chip.textContent='LIVE';$('backlog-wrap').style.display='none'}
+ $('hostd-info').textContent=`hostd ${d.hostd.version}${d.hostd.latest&&d.hostd.latest!==d.hostd.version?' (update: '+d.hostd.latest+' available)':''} · ${d.hostd.network} · node restarts in log: ${d.hostd.restarts}`;
+ $('last-ts').textContent=s.last_line_ts||'-';
+ $('rate').textContent=s.rate_lps;
+ $('rots').textContent=s.rotations;
+ // cards
+ const rpc=d.rpc.reduce((a,r)=>(a[r.rpc]=r,a),{});
+ const reads=rpc['ReadSector'],writes=rpc['WriteSector']||rpc['AppendSectors'];
+ const rSum=(rpc['ReadSector']||{count:0}).count,wSum=(rpc['WriteSector']||{count:0}).count+(rpc['AppendSectors']||{count:0}).count;
+ const tot=Object.values(rpc).reduce((a,r)=>a+r.count,0);
+ let cards='';
+ cards+=card('total RPCs',fmt(tot));
+ cards+=card('sector reads',fmt(rSum)+' <small>avg '+(reads?(reads.avg*1000).toFixed(0):0)+'ms</small>');
+ cards+=card('sector writes',fmt(wSum)+' <small>avg '+(((rpc['WriteSector']||{avg:0}).avg)*1000).toFixed(0)+'ms</small>');
+ const e24=d.levels_24h.error||0,w24=d.levels_24h.warn||0;
+ cards+=card('errors 24h',`<span class="${e24?'err':''}">${e24}</span> <small>warn ${w24}</small>`);
+ cards+=card('active peers',d.peers.filter(p=>p.last_seen&&p.last_seen.slice(0,10)===new Date().toISOString().slice(0,10)).length+' <small>today</small>');
+ cards+=card('lines parsed',fmt(+s.lines_total)+` <small>bad ${s.bad_lines}</small>`);
+ $('cards').innerHTML=cards;
+ // hourly chart
+ const hv=d.hourly;maxHour=Math.max(1,...hv.map(h=>Math.max(h.reads,h.writes,h.other)));
+ const W=1000,H=160,bw=Math.max(1,Math.floor(W/48)-2);
+ let svg=`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" width="100%" height="${H}">`;
+ hv.forEach((h,i)=>{
+   const x=i*(W/48)+2;
+   const hr=h.reads/maxHour*(H-30),hw=h.writes/maxHour*(H-30),ho=h.other/maxHour*(H-30);
+   svg+=`<rect x="${x}" y="${H-20-ho}" width="${bw}" height="${Math.max(ho,ho?1:0)}" fill="#30363d"><title>${h.hour}\nother: ${h.other}</title></rect>`;
+   svg+=`<rect x="${x}" y="${H-20-ho-hr}" width="${bw}" height="${Math.max(hr,hr?1:0)}" fill="#58a6ff"><title>${h.hour}\nreads: ${h.reads} (avg ${h.read_avg_ms??'-'}ms)</title></rect>`;
+   svg+=`<rect x="${x}" y="${H-20-ho-hr-hw}" width="${bw}" height="${Math.max(hw,hw?1:0)}" fill="#a371f7"><title>${h.hour}\nwrites: ${h.writes} (avg ${h.write_avg_ms??'-'}ms)</title></rect>`;
+ });
+ for(let i=0;i<hv.length;i+=8){svg+=`<text x="${i*(W/48)+4}" y="${H-5}" fill="#8b949e" font-size="10">${hv[i].hour.slice(5,10)}</text>`}
+ svg+='</svg>';
+ $('hourly').innerHTML=svg;
+ // hostd API state
+ const a=d.api;
+ if(a){
+  const sc=n=>Number(n||0).toLocaleString('en-US',{maximumFractionDigits:0});
+  const cards2=[
+   ['wallet',sc(a.wallet_sc)+' <small>SC</small>'],
+   ['immature',sc(a.immature_sc)+' <small>SC</small>'],
+   ['earned revenue',sc(a.earned.total)+' <small>SC</small>'],
+   ['potential revenue',sc(a.potential.total)+' <small>SC</small>'],
+   ['account credits',sc(a.accounts.balance_sc)+' <small>SC / '+a.accounts.active+' accts</small>'],
+   ['syncer peers',a.syncer_peers],
+   ['block height',(a.height||0).toLocaleString()],
+   ['accepting',a.accepting?'<span class="ok">yes</span>':'<span class="err">no</span>']];
+  $('state-cards').innerHTML=cards2.map(c=>card(c[0],c[1])).join('');
+  const achip=$('api-sync');
+  achip.className='chip '+(a.synced?'live':'catch');
+  achip.textContent=a.synced?'SYNCED':'index lag '+(a.height-a.index_height);
+  $('alerts').innerHTML=((a.alerts||[]).length?'<div style="font-size:12px;color:var(--dim);margin-bottom:4px">active announcements <span class="dismissall" id="dismiss-all">dismiss all</span></div>':'')+(a.alerts||[]).map(al=>{const cls=al.severity==='error'?'err':al.severity==='warn'?'warn':'ok';return `<div class="alrow ${cls}">[${(al.timestamp||'').slice(0,19)}] ${esc(al.severity)}: ${esc(al.message)}<span class="dismiss" data-id="${esc(al.id)}" title="dismiss this alert">&#10005;</span></div>`}).join('')||'<span style="color:var(--dim);font-size:12px">no active alerts</span>';
+  const da=$('dismiss-all'); if(da) da.onclick=async()=>{try{const ids=(a.alerts||[]).map(x=>x.id); const r=await fetch((window.BASE||'')+'/api/alerts/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(ids)}); if(!r.ok) throw new Error('HTTP '+r.status); $('alerts').innerHTML='<span style="color:var(--dim);font-size:12px">no active alerts</span>';}catch(e){alert('dismiss all failed: '+e.message);}};
+  $('alerts').querySelectorAll('.dismiss').forEach(el=>el.onclick=async()=>{
+   el.style.pointerEvents='none';
+   try{
+    const r=await fetch((window.BASE||'')+'/api/alerts/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([el.dataset.id])});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    el.parentElement.remove();
+   }catch(e){el.style.pointerEvents='';alert('dismiss failed: '+e.message);}
+  });
+ }else{
+  $('state-cards').innerHTML='<span style="color:var(--dim)">waiting for first API sample&hellip;</span>';
+  $('api-sync').className='chip catch';$('api-sync').textContent='API ...';
+ }
+ // per-volume traffic
+ const vh=d.vol_hourly||[];
+ if(vh.length){
+  const hours=[...new Set(vh.map(r=>r.hour))].sort();
+  const byVol={};
+  vh.forEach(r=>{const v=byVol[r.volume_id]=byVol[r.volume_id]||{path:r.path,series:{}};v.series[r.hour]=r;});
+  let html='';
+  Object.keys(byVol).map(Number).sort((x,y)=>x-y).forEach(vid=>{
+   const v=byVol[vid],W=300,H=80,n=hours.length,bw=Math.max(1,Math.floor(W/n)-1);
+   let mx=1;hours.forEach(h=>{const r=v.series[h];if(r)mx=Math.max(mx,r.reads,r.writes);});
+   let svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none">`;
+   hours.forEach((h,i)=>{
+    const r=v.series[h];if(!r)return;
+    const x=i*(W/n)+1,hr=r.reads/mx*(H-16),hw=r.writes/mx*(H-16);
+    svg+=`<rect x="${x}" y="${H-14-hw}" width="${bw}" height="${Math.max(hw,hw?1:0)}" fill="#a371f7"><title>${h}\nwrites ${r.writes} (${(r.writes*4).toLocaleString()} MiB)</title></rect>`;
+    svg+=`<rect x="${x}" y="${H-14-hw-hr}" width="${bw}" height="${Math.max(hr,hr?1:0)}" fill="#58a6ff"><title>${h}\nreads ${r.reads} (${(r.reads*4).toLocaleString()} MiB)</title></rect>`;
+   });
+   svg+=`<text x="2" y="${H-3}" fill="#8b949e" font-size="9">${esc(v.path)} — peak ${mx.toLocaleString()} sect/h</text></svg>`;
+   html+=`<div class="card" style="padding:6px"><b style="font-size:11px;color:var(--dim)">vol ${vid}</b>${svg}</div>`;
+  });
+  $('vol-charts').innerHTML=html;
+  $('vol-table').querySelector('tbody').innerHTML=((a&&a.volumes)||[]).map(v=>{
+   const p=v.total?v.used/v.total*100:0;
+   return `<tr><td>${esc(v.path)}</td><td class="num">${v.used.toLocaleString()}</td><td class="num">${v.total.toLocaleString()}</td><td class="num">${v.pct}%<div class="bar" style="width:${p}%;display:block;background:${p>90?'var(--err)':'var(--acc)'}"></div></td><td class="num">${v.failed_reads}</td><td class="num">${v.failed_writes}</td><td>${esc(v.status)}</td></tr>`}).join('');
+ }else{$('vol-charts').innerHTML='<span style="color:var(--dim)">collecting volume samples (needs two poll cycles)&hellip;</span>';}
+ // latency
+ const groups=[['ReadSector','reads'],['WriteSector','writes'],['AppendSectors','appends']];
+ let lat='';
+ groups.forEach(([name,label])=>{
+   const arr=d.lat[name];if(!arr)return;
+   const tot=arr.reduce((a,b)=>a+b,0);if(!tot)return;
+   const mx=Math.max(...arr);
+   lat+=`<div style="margin-bottom:10px"><b style="font-size:12px">${label}</b>`;
+   arr.forEach((c,i)=>{
+     const w=100*c/mx;
+     lat+=`<div class="bar-wrap" style="height:16px"><span style="width:44px;color:var(--dim);font-size:11px">${d.lat_buckets[i]}</span><div class="bar ${name==='ReadSector'?'':'w'}" style="width:${w}%"></div><span style="font-size:11px;color:var(--dim)">${fmt(c)} (${(100*c/tot).toFixed(1)}%)</span></div>`;
+   });
+   lat+='</div>';
+ });
+ $('lat').innerHTML=lat||'<span style="color:var(--dim)">no data yet</span>';
+ // notable
+ $('notable').querySelector('tbody').innerHTML=d.notable.map(n=>{
+   const cls=n.level==='error'?'err':n.level==='warn'?'warn':'ok';
+   let det='';try{const o=JSON.parse(n.detail);det=o.error||o.latest||o.address||''}catch(e){}
+   return `<tr><td style="white-space:nowrap">${esc(n.ts)}</td><td class="${cls}">${esc(n.level)}</td><td><b>${esc(n.msg)}</b> <span class="det">${esc(det)}</span></td><td style="width:1%"><span class="dismiss" style="float:none" data-id="${n.id}">&#10005;</span></td></tr>`}).join('')||'<tr><td colspan="4" style="color:var(--dim);font-size:12px;padding:8px">no recent events — cleared or quiet node</td></tr>';
+  $('notable').querySelectorAll('.dismiss').forEach(el=>el.onclick=async()=>{
+   el.style.pointerEvents='none';
+   try{
+    const r=await fetch((window.BASE||'')+'/api/notable/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[+el.dataset.id]})});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    el.closest('tr').remove();
+   }catch(e){el.style.pointerEvents='';alert('dismiss failed: '+e.message);}
+  });
+  const cn=$('clear-notable');
+  if(cn) cn.onclick=async()=>{
+   try{
+    const r=await fetch((window.BASE||'')+'/api/notable/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({all:true})});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    $('notable').querySelector('tbody').innerHTML='<tr><td colspan="4" style="color:var(--dim);font-size:12px;padding:8px">no recent events — cleared or quiet node</td></tr>';
+   }catch(e){alert('clear failed: '+e.message);}
+  };
+ // peers (click headers to sort)
+ window.__peers=(d.peers||[]).slice();
+ if(!window.__peerSort)window.__peerSort={key:'total',dir:-1};
+ renderPeers();
+ // rpc table
+ $('rpc').querySelector('tbody').innerHTML=d.rpc.map(r=>{
+   const t=r.count,w=Math.min(100,100*t/Math.max(1,d.rpc[0].count));
+   return `<tr><td>${esc(r.rpc)}</td><td class="num">${fmt(r.count)}</td><td class="num">${(r.avg*1000).toFixed(0)}ms</td><td class="num">${r.max>=10?(r.max).toFixed(1)+'s':(r.max*1000).toFixed(0)+'ms'}</td><td style="width:30%"><div class="bar" style="width:${w}%"></div></td></tr>`}).join('');
+ // events
+ $('events').querySelector('tbody').innerHTML=d.events.map(e=>{
+   const cls=e.level==='error'?'err':e.level==='warn'?'warn':'';
+   return `<tr><td class="${cls}">${esc(e.level)}</td><td title="${esc(e.logger)}">${esc(e.msg)}</td><td class="num">${fmt(e.count)}</td><td>${esc(e.last_seen)}</td></tr>`}).join('');
+ $('foot').textContent=`monitor uptime ${Math.round(+s.monitor_uptime/60)} min · ${fmt(+s.lines_total)} lines parsed (${s.bad_lines} bad) · dashboard auto-refreshes every 5s · ${d.now}`;
+}
+function pval(p,k){return k==='total'?p.reads+p.writes+p.other:k==='last'?p.last_seen:p[k]}
+function ipkey(s){
+ const m=/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s||'');
+ return m?[Number(m[1]),Number(m[2]),Number(m[3]),Number(m[4])]:null;
+}
+function cmp(x,y,dir){
+ if(Array.isArray(x)&&Array.isArray(y)){
+  for(let i=0;i<4;i++){const xa=x[i]||0,ya=y[i]||0;if(xa!==ya)return (xa<ya?-1:1)*dir;}
+  return 0;
+ }
+ return (x<y?-1:x>y?1:0)*dir;
+}
+function renderPeers(){
+ const ps=window.__peerSort,PP=window.__peers||[];
+ PP.sort((a,b)=>{
+  if(ps.key==='peer'){const ka=ipkey(a.peer),kb=ipkey(b.peer);
+   if(ka&&kb)return cmp(ka,kb,ps.dir);
+   if(ka)return -ps.dir;if(kb)return ps.dir;}
+  return cmp(pval(a,ps.key),pval(b,ps.key),ps.dir)});
+ const mx=Math.max(1,...PP.map(p=>p.reads+p.writes+p.other));
+ $('peers').querySelector('tbody').innerHTML=PP.map(p=>{
+  const t=p.reads+p.writes+p.other,w=Math.min(100,100*t/mx);
+  return `<tr><td>${esc(p.peer)}</td><td class="num">${fmt(p.reads)}</td><td class="num">${fmt(p.writes)}</td><td class="num">${fmt(p.other)}</td><td class="num">${fmt(t)}<div class="bar" style="width:${w}%;display:block"></div></td><td>${esc(p.last_seen)}</td></tr>`}).join('');
+ document.querySelectorAll('#peers th.sortable').forEach(th=>{
+  if(th.__base===undefined)th.__base=th.textContent;
+  th.textContent=th.__base;
+  if(th.dataset.key===ps.key)th.textContent+=ps.dir===-1?' \u25BE':' \u25B4';
+ });
+}
+document.querySelectorAll('#peers th.sortable').forEach(th=>th.onclick=()=>{
+ const k=th.dataset.key,cur=window.__peerSort||{key:'total',dir:-1};
+ window.__peerSort={key:k,dir:cur.key===k?-cur.dir:-1};
+ renderPeers();
+});
+async function tick(){try{const r=await fetch((window.BASE||'')+'/api/summary');render(await r.json())}catch(e){$('status-chip').className='chip err';$('status-chip').textContent='offline'}}
+tick();setInterval(tick,5000);
+</script></body>
+</div>
+</body></html>

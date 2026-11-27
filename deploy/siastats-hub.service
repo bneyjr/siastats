@@ -1,0 +1,14 @@
+[Unit]
+Description=siastats hub - consolidated multi-node stats dashboard
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/siastats/hub.py
+WorkingDirectory=/opt/siastats
+# Fleet overview + one tab per node, defined in hub-nodes.json
+Environment=SIASTATS_HUB_PORT=8790
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

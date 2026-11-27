@@ -1,0 +1,198 @@
+# siastats — System Documentation
+
+Internals and operational reference for the whole system. For a quick
+introduction see the [README](README.md); this file explains how the pieces
+work, how data flows, and how to operate and verify a deployment.
+
+## 1. Overview
+
+```
+                      ┌────────────────────────────────────────────┐
+                      │              siastats agent                │
+                      │                 (each node)               │
+                      │                                            │
+ hostd.log ──tail────▶│ Tailer thread      ▶ stats.db (SQLite/WAL) │
+ (JSON lines)         │                    │                      │
+                      │                    ▼                      │
+ hostd API ──poll────▶│ ApiPoller thread ──┘                       │
+ (:9980, basic auth)  │                    │                      │
+                      │  HTTP server (:8787) ◀── page.html (UI)    │
+                      └────────────────────┼───────────────────────┘
+                                           │  /api/summary (JSON)
+              ┌────────────────────────────▼───────────────┐
+              │                siastats hub                 │
+              │  (:8790, one per fleet, proxies agents)     │
+              │  tabs: Fleet | node1 | node2 | ...          │
+              └─────────────────────────────────────────────┘
+                                           │
+                                     browser (one port, no creds)
+```
+
+Three moving pieces, each a single stdlib-only Python file (plus one shared
+HTML file):
+
+| Component | File | Runs on | Purpose |
+|---|---|---|---|
+| Agent | `siastats.py` | every node | tail the log, aggregate, poll hostd API, serve dashboard |
+| UI | `page.html` | — | the whole dashboard; loaded from disk by agent AND hub |
+| Hub | `hub.py` | any one node | consolidated multi-node view, proxies agents |
+
+Design rules:
+
+- **No dependencies.** Python 3.8+ standard library only; no CDN, no build
+  step, no JS libraries. The dashboard works on a LAN with no internet.
+- **Raw log lines are never stored.** Every line is folded into aggregates
+  at parse time; a multi-GB log becomes a few MB of SQLite.
+- **The browser never talks to hostd.** The agent holds the API credential;
+  mutating actions chain browser → agent → hostd.
+
+## 2. The agent (`siastats.py`)
+
+Three threads:
+
+### 2.1 Tailer (log ingestion)
+
+1. **Fast path** — ~97% of lines are `level=info, msg="RPC success"`. These
+   are parsed with string `find()` extraction (no `json.loads`): timestamp
+   from the fixed line prefix, then `rpc`, `peerAddress`, `elapsed` pulled by
+   key. Runs at >100k lines/s.
+2. **Slow path** — everything else goes through `json.loads` and is bucketed
+   as a generic event (level/logger/msg). A hot-type line whose fast
+   extraction fails is routed back through the hot aggregation, so the same
+   metric never forks into two tables.
+3. **Buffers** — parsed lines increment in-memory dicts
+   (`events`, per-hour RPC buckets, per-peer totals, latency histogram
+   buckets, notable-event queue).
+4. **Commit** — every 5 seconds (and mid-backlog, same interval) buffers are
+   flushed with `INSERT ... ON CONFLICT DO UPDATE` in one SQLite
+   transaction, together with the checkpoint. Counters are seeded from the
+   DB on startup so totals never reset.
+
+### 2.2 Log rotation (the invariant: no line lost or counted twice)
+
+The tailer **holds the file descriptor** while following:
+
+| Event | Detection | Action |
+|---|---|---|
+| New data | `fstat(fd).st_size > pos` | read in 4 MB chunks, split at last `\n`, keep partial in buffer |
+| Roll: `mv` + new file | `stat(path).st_ino != fstat(fd).st_ino` | drain old fd to EOF first, then reopen path from byte 0 |
+| Roll: copytruncate | `st_size < pos` | seek(0) on the same fd; pre-truncate content was already counted |
+| Roll while agent down | checkpoint inode ≠ live inode on resume | glob `log.*` (skip `.gz`), find the moved file **by inode**, finish it, then start live file |
+| Agent restart | checkpoint `(inode, line-aligned offset)` | `pos - len(buf)` is committed, so resume never lands mid-line |
+
+### 2.3 ApiPoller (hostd state)
+
+Every 30 s, calls (basic auth, credential from `SIASTATS_API_PASS`):
+
+| Endpoint | Feeds |
+|---|---|
+| `/wallet` | balance cards, hourly wallet history |
+| `/metrics` | earned/potential revenue, active accounts |
+| `/state` | version, node start time, announcement height |
+| `/consensus/tipstate`, `/index/tip` | height, index-sync chip |
+| `/syncer/peers` | peer count |
+| `/alerts` | announcements block (dismissable) |
+| `/settings` | accepting-contracts flag |
+| `/volumes` | per-volume fill/health table + **per-volume traffic** |
+
+**Per-volume traffic**: hostd exposes *cumulative* `successfulReads/Writes`
+counters. The poller stores the *delta* between samples into per-hour rows.
+**Counter reset**: a hostd restart zeroes the counters; if `cur < prev`, the
+current value is stored as "all traffic since restart" instead of being
+dropped by `max(0, cur-prev)`, and the reset is logged.
+
+### 2.4 HTTP routes (agent)
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/` | GET | dashboard (`page.html`, `Cache-Control: no-store`) |
+| `/api/summary` | GET | everything the UI needs, built from SQL group-bys |
+| `/api/alerts/dismiss` | POST | `["<hex id>", ...]` → forwarded to hostd; wakes the poller for an instant refresh |
+| `/api/notable/dismiss` | POST | `{"ids":[..]}` or `{"all":true}` → deletes display-ring rows only |
+| `/healthz` | GET | liveness |
+
+## 3. Data model (`stats.db`)
+
+| Table | Grain | Purpose |
+|---|---|---|
+| `meta` | key | checkpoint (path/inode/offset), totals, hostd version, last API snapshot (`api_state` JSON) |
+| `events` | hour × level × logger × msg | non-RPC event counts |
+| `rpc` | hour × rpc × peer | hourly RPC traffic per renter |
+| `rpc_tot` | rpc type | all-time counts, latency sum/max |
+| `peers` | peer IP | all-time reads/writes/other, first/last seen |
+| `lat` | rpc × bucket | latency histogram (<50ms … 10s+) |
+| `notable` | row (ring, last 600) | recent errors/warnings/events feed — **display only** |
+| `vol_hour` | hour × volume | per-volume sector read/write deltas + last fill snapshot |
+| `state_hour` | hour | wallet / earned-revenue history (last sample of each hour) |
+
+**Retention** — hourly aggregates (`events`, `rpc`) trimmed after 1 year;
+all-time tables (`rpc_tot`, `peers`, `lat`) never trimmed; `notable` is a
+600-row ring. `state_hour`/`vol_hour` grow slowly (~rows = 24 × node-days).
+
+**Invariants** — `notable` is derivable from the log: if it is ever wiped
+(`tools/rebuild-notable.py` re-scans and rebuilds it). Aggregate tables are
+*never* touched by dismiss actions, so stats stay truthful while the feed
+shows a clean slate.
+
+## 4. The UI (`page.html`)
+
+One self-contained page, no external assets (favicon is an inline data-URI
+SVG). All rendering happens client-side from `/api/summary`:
+
+- Auto-refresh every 5 s; if the fetch fails the status chip flips to
+  **offline** so stale data is obvious.
+- All fetches go through `window.BASE` — unset on the standalone agent,
+  `/n/<id>` when served by the hub. The same file powers both.
+- Dismiss controls (alerts + recent events) are prominent by design
+  (red, bordered) and re-bind after every refresh cycle.
+- Sortable tables: click header to toggle ▾/▴; IP columns compare as
+  numeric octet tuples, not strings. Sort state survives refresh.
+
+## 5. The hub (`hub.py`)
+
+- Node list from `hub-nodes.json` (`id`, `label`, agent `url`).
+- A refresher thread polls each agent's `/api/summary` every 5 s into a
+  cache; the browser is served from cache (a down node shows a **DOWN**
+  card, never a spinner).
+- Serves the same `page.html` plus an injected tab bar
+  (`Fleet overview | node | node ...`), a default `window.BASE` injected
+  in `<head>` before the first auto-refresh tick, and a Fleet tab built
+  from the per-node caches.
+- Proxies the dismiss POSTs per node, so alerts/events are dismissed on
+  the node they belong to.
+- **One port** — the browser never learns agent URLs or credentials, and
+  only the hub's port needs to be forwarded through a firewall.
+
+## 6. Deployment layout (reference)
+
+```
+/opt/siastats/
+  siastats.py      page.html      hub.py      hub-nodes.json
+  stats.db (+wal)  # agent state
+
+systemd: siastats.service, siastats-hub.service
+  (Restart=always; env vars per the README table)
+```
+
+Restart behavior: the agent resumes from its checkpoint (never rescans),
+counters continue from the DB, the hub re-caches within one interval.
+
+## 7. Operations runbook
+
+| Situation | What happens / what to do |
+|---|---|
+| Roll the log (any style) | Nothing to do. Ledger-test it on a synthetic log with `tools/rot-test.sh`. |
+| hostd restarts | Volume counters reset — handled (see 2.3). hostd re-raises recurring alerts (e.g. version check) after dismissal — that's the daemon. |
+| Agent crash/reboot | systemd restarts it; resume from checkpoint; totals preserved. |
+| Verify ingestion accuracy | `head -c $CKPT_OFFSET hostd.log | wc -l` must equal the reported `lines_total` at that offset. |
+| Verify a UI deploy | DOM assertions in a real browser (chart `<rect>` counts, tab presence, computed styles) — not screenshots, which viewport-crop long pages. |
+| Rebuild the events feed | `tools/rebuild-notable.py` (display ring only; aggregates unaffected). |
+
+## 8. Security posture
+
+- Dashboard is read-only except dismiss actions, but shows wallet balance —
+  keep it behind a firewall/reverse proxy if exposed beyond the LAN.
+- The agent holds the hostd API password in its environment; the password
+  itself is never sent to the browser, and dismiss calls are proxied.
+- `hostd.yml` (contains the API password and recovery phrase) must never
+  be committed.

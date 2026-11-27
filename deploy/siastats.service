@@ -1,0 +1,20 @@
+[Unit]
+Description=siastats - Sia hostd log monitor
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/siastats/siastats.py
+WorkingDirectory=/opt/siastats
+# hostd's JSON-lines log file (required)
+Environment=SIASTATS_LOG=/path/to/hostd-data/hostd.log
+# SQLite stats DB (defaults alongside siastats.py if unset)
+Environment=SIASTATS_DB=/opt/siastats/stats.db
+# hostd API password from hostd.yml (enables wallet/revenue/volume panels)
+Environment=SIASTATS_API_PASS=changeme
+# Dashboard port
+Environment=SIASTATS_PORT=8787
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

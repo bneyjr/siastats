@@ -1,0 +1,1010 @@
+#!/usr/bin/env python3
+"""Sia hostd log monitor.
+
+Tails hostd.log (JSON lines), aggregates stats into SQLite, and serves a
+self-contained dashboard on 0.0.0.0:8787.
+
+Rotation-safe by design:
+- While following, the tailer HOLDS the fd. If hostd.log is moved/renamed
+  (mv + recreate), the old fd is drained to EOF first, then the live path is
+  reopened from byte 0 -> no line is ever lost.
+- If the file is truncated in place (copytruncate), the same fd is seeked
+  back to 0; the pre-truncate content was already counted.
+- A checkpoint (path, inode, offset) is committed to SQLite every few seconds,
+  so a restart resumes exactly where it stopped, and finished rotations are
+  recovered by scanning for the moved file by inode.
+"""
+import base64
+import sys
+import glob
+import json
+import os
+import sqlite3
+import threading
+import time
+import urllib.request
+import urllib.error
+from collections import deque
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LOG_PATH = os.environ.get("SIASTATS_LOG", "")
+DB_PATH = os.environ.get("SIASTATS_DB",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "stats.db"))
+PORT = int(os.environ.get("SIASTATS_PORT", "8787"))
+API_URL = os.environ.get("SIASTATS_API_URL", "http://localhost:9980/api")
+API_PASS = os.environ.get("SIASTATS_API_PASS", "")
+API_INTERVAL = float(os.environ.get("SIASTATS_API_INTERVAL", "30"))
+COMMIT_INTERVAL = 5.0
+POLL_INTERVAL = 1.0
+NOTABLE_MAX = 600
+KEEP_HOURS = 24 * 365          # trim hourly aggregates older than 1 year
+
+LAT_BUCKETS = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, float("inf")]
+READ_RPCS = {"ReadSector"}
+WRITE_RPCS = {"WriteSector", "AppendSectors"}
+INTERESTING = {
+    "hostd", "node started", "shutting down", "shutting down...",
+    "new version available", "started RHP4 listener", "started RHP4 QUIC listener",
+    "RPC failed", "announced", "synced", "wallet locked", "wallet unlocked",
+    "created volume", "resized volume", "removed volume", "sector lost",
+    "pruned contract", "archived contract",
+}
+
+
+def _x(s, key):
+    k = '"%s":"' % key
+    i = s.find(k)
+    if i < 0:
+        return None
+    i += len(k)
+    j = s.find('"', i)
+    if j < 0:
+        return None
+    return s[i:j]
+
+
+def _num(s, key):
+    k = '"%s":' % key
+    i = s.find(k)
+    if i < 0:
+        return None
+    i += len(k)
+    j = i
+    while j < len(s) and (s[j].isdigit() or s[j] == "." or s[j] == "-"):
+        j += 1
+    try:
+        return float(s[i:j])
+    except ValueError:
+        return None
+
+
+def _hour(ts):
+    return ts[:13] if ts else "unknown"
+
+
+def utc_hour_str(hours_ago):
+    """ISO hour string 'hours_ago' hours in the PAST. Positive = past."""
+    return (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H")
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS events(
+    hour TEXT, level TEXT, logger TEXT, msg TEXT,
+    count INTEGER, last_seen TEXT,
+    PRIMARY KEY(hour, level, logger, msg)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rpc(
+    hour TEXT, rpc TEXT, peer TEXT,
+    count INTEGER, esum REAL, emax REAL,
+    PRIMARY KEY(hour, rpc, peer)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rpc_tot(
+    rpc TEXT PRIMARY KEY, count INTEGER, esum REAL, emax REAL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS peers(
+    peer TEXT PRIMARY KEY, reads INTEGER, writes INTEGER, other INTEGER,
+    first_seen TEXT, last_seen TEXT) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS lat(
+    rpc TEXT, bucket INTEGER, count INTEGER,
+    PRIMARY KEY(rpc, bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS notable(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT, level TEXT, logger TEXT, msg TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS vol_hour(
+    hour TEXT, volume_id INTEGER, path TEXT,
+    reads INTEGER, writes INTEGER,
+    failed_reads INTEGER, failed_writes INTEGER,
+    used_sectors INTEGER, total_sectors INTEGER,
+    PRIMARY KEY(hour, volume_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS state_hour(
+    hour TEXT PRIMARY KEY,
+    wallet TEXT, immature TEXT, unconfirmed TEXT,
+    earned_rpc TEXT, earned_storage TEXT, earned_ingress TEXT, earned_egress TEXT,
+    accounts_active INTEGER, accounts_balance TEXT,
+    height INTEGER, peers INTEGER) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_rpc_hour ON rpc(hour);
+CREATE INDEX IF NOT EXISTS idx_events_hour ON events(hour);
+"""
+
+
+class Tailer(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.db = None
+        self.f = None
+        self.pos = 0
+        self.buf = b""
+        # buffers
+        self.ev = {}       # (hour,level,logger,msg) -> [count, last_seen]
+        self.rpcbuf = {}   # (hour,rpc,peer) -> [count, esum, emax]
+        self.rpctot = {}   # rpc -> [count, esum, emax]
+        self.peerbuf = {}  # peer -> [reads, writes, other, first_seen, last_seen]
+        self.latbuf = {}   # (rpc,bucket) -> count
+        self.notable_q = []
+        self.meta = {}     # pending meta upserts
+        # counters
+        self.lines = 0
+        self.bad_lines = 0
+        self.rotations = 0
+        self.last_ts = ""
+        self.rate_samples = deque(maxlen=16)  # (t, lines)
+        self.rate = 0.0
+        self._flush_no = 0
+        self._last_trim = 0.0
+        self.boot = time.time()
+        self._backlog_active = False
+        self._chunk_flush = 0.0
+
+    # ---------------- line processing ----------------
+
+    def process_line(self, raw):
+        self.lines += 1
+        try:
+            s = raw.decode("utf-8", "replace").strip()
+        except Exception:
+            s = ""
+        if not s:
+            return
+        ts = None
+        # fast path: the overwhelming majority are info/RPC success lines
+        if s.startswith('{"level":"info","ts":"') and len(s) > 43 and s[42] == '"':
+            ts = s[22:42]
+            if '"msg":"RPC success"' in s:
+                rpc = _x(s, "rpc")
+                peer = _x(s, "peerAddress")
+                el = _num(s, "elapsed")
+                if rpc is not None and peer is not None and el is not None:
+                    if peer.startswith("["):
+                        peer = peer[1:peer.find("]")]
+                    elif ":" in peer:
+                        peer = peer.rsplit(":", 1)[0]
+                    self.bump_rpc(ts, rpc, peer, el)
+                    self.last_ts = ts
+                    return
+        # slow path
+        try:
+            obj = json.loads(s)
+        except Exception:
+            self.bad_lines += 1
+            return
+        ts = obj.get("ts") or ts
+        lvl = obj.get("level", "?")
+        lg = obj.get("logger", "-")
+        msg = obj.get("msg", "?")
+        if msg == "RPC success":
+            # reached the slow path because a field failed fast extraction;
+            # still belongs in RPC stats, not the events table
+            rpc = obj.get("rpc")
+            peer = str(obj.get("peerAddress") or "?")
+            if peer.startswith("["):
+                peer = peer[1:peer.find("]")]
+            elif ":" in peer:
+                peer = peer.rsplit(":", 1)[0]
+            try:
+                el = float(obj.get("elapsed", 0.0))
+            except (TypeError, ValueError):
+                el = 0.0
+            if rpc:
+                self.bump_rpc(ts, rpc, peer, el)
+                self.last_ts = ts if ts else self.last_ts
+                return
+        self.bump_event(ts, lvl, lg, msg)
+        self.last_ts = ts if ts else self.last_ts
+        # special meta captures
+        if msg == "hostd":
+            self.meta_set("hostd_version", str(obj.get("version", "?")))
+            self.meta_set("network", str(obj.get("network", "?")))
+            self.meta_set("hostd_commit", str(obj.get("commit", "?")))
+        elif msg == "node started":
+            self.meta_set("node_started_at", ts or "")
+            self.meta_incr("restarts")
+        elif msg == "new version available":
+            self.meta_set("latest_version", str(obj.get("latest", "?")))
+        # notable events
+        if lvl in ("error", "warn") or msg in INTERESTING:
+            detail = {k: v for k, v in obj.items()
+                      if k not in ("level", "ts", "caller", "logger")}
+            try:
+                det = json.dumps(detail, sort_keys=True)
+            except Exception:
+                det = ""
+            self.notable_q.append((ts or "", lvl, lg, msg, det[:700]))
+            if len(self.notable_q) > 200:
+                self.notable_q = self.notable_q[-200:]
+
+    def bump_rpc(self, ts, rpc, peer, el):
+        h = _hour(ts)
+        k = (h, rpc, peer)
+        b = self.rpcbuf.get(k)
+        if b is None:
+            self.rpcbuf[k] = b = [0, 0.0, 0.0]
+        b[0] += 1
+        b[1] += el
+        if el > b[2]:
+            b[2] = el
+        t = self.rpctot.get(rpc)
+        if t is None:
+            self.rpctot[rpc] = t = [0, 0.0, 0.0]
+        t[0] += 1
+        t[1] += el
+        if el > t[2]:
+            t[2] = el
+        for i, edge in enumerate(LAT_BUCKETS):
+            if el < edge:
+                self.latbuf[(rpc, i)] = self.latbuf.get((rpc, i), 0) + 1
+                break
+        p = self.peerbuf.get(peer)
+        if p is None:
+            self.peerbuf[peer] = p = [0, 0, 0, ts, ts]
+        if rpc in READ_RPCS:
+            p[0] += 1
+        elif rpc in WRITE_RPCS:
+            p[1] += 1
+        else:
+            p[2] += 1
+        p[4] = ts
+
+    def bump_event(self, ts, lvl, lg, msg):
+        k = (_hour(ts), lvl, lg, msg)
+        b = self.ev.get(k)
+        if b is None:
+            self.ev[k] = b = [0, ts or ""]
+        b[0] += 1
+        if ts and ts > b[1]:
+            b[1] = ts
+
+    # ---------------- meta helpers ----------------
+
+    def meta_set(self, key, value):
+        self.meta[key] = str(value)
+
+    def meta_incr(self, key):
+        self.meta["__incr__" + key] = self.meta.get("__incr__" + key, 0) + 1
+
+    def get_meta(self, key, default=""):
+        v = self.meta.get(key)
+        if v is None:
+            try:
+                row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+                return row[0] if row else default
+            except Exception:
+                return default
+        return v
+
+    # ---------------- db ----------------
+
+    def open_db(self):
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        self.db = sqlite3.connect(DB_PATH, timeout=30)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+
+    def flush(self):
+        if self._backlog_active:
+            self.meta_set("backlog_done", self.pos)
+        if self.f is not None:
+            try:
+                st = os.fstat(self.f.fileno())
+                self.meta_set("ckpt_inode", st.st_ino)
+                self.meta_set("ckpt_offset", self.pos - len(self.buf))
+                self.meta_set("ckpt_size", st.st_size)
+            except Exception:
+                pass
+        self.meta_set("lines_total", self.lines)
+        self.meta_set("bad_lines", self.bad_lines)
+        self.meta_set("rotations", self.rotations)
+        self.meta_set("last_line_ts", self.last_ts)
+        self.rate_samples.append((time.time(), self.lines))
+        if len(self.rate_samples) >= 2:
+            t0, l0 = self.rate_samples[0]
+            t1, l1 = self.rate_samples[-1]
+            if t1 > t0:
+                self.rate = (l1 - l0) / (t1 - t0)
+        self.meta_set("rate_lps", round(self.rate, 1))
+        self.meta_set("monitor_uptime", int(time.time() - self.boot))
+
+        cur = self.db.cursor()
+        cur.execute("BEGIN")
+        if self.ev:
+            cur.executemany(
+                "INSERT INTO events(hour,level,logger,msg,count,last_seen) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(hour,level,logger,msg) DO UPDATE SET "
+                "count=count+excluded.count, last_seen=MAX(last_seen, excluded.last_seen)",
+                [(k[0], k[1], k[2], k[3], v[0], v[1]) for k, v in self.ev.items()])
+            self.ev.clear()
+        if self.rpcbuf:
+            cur.executemany(
+                "INSERT INTO rpc(hour,rpc,peer,count,esum,emax) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(hour,rpc,peer) DO UPDATE SET "
+                "count=count+excluded.count, esum=esum+excluded.esum, "
+                "emax=MAX(emax, excluded.emax)",
+                [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in self.rpcbuf.items()])
+            self.rpcbuf.clear()
+        if self.rpctot:
+            cur.executemany(
+                "INSERT INTO rpc_tot(rpc,count,esum,emax) VALUES(?,?,?,?) "
+                "ON CONFLICT(rpc) DO UPDATE SET count=count+excluded.count, "
+                "esum=esum+excluded.esum, emax=MAX(emax, excluded.emax)",
+                [(k, v[0], v[1], v[2]) for k, v in self.rpctot.items()])
+            self.rpctot.clear()
+        if self.peerbuf:
+            cur.executemany(
+                "INSERT INTO peers(peer,reads,writes,other,first_seen,last_seen) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(peer) DO UPDATE SET "
+                "reads=reads+excluded.reads, writes=writes+excluded.writes, "
+                "other=other+excluded.other, last_seen=excluded.last_seen",
+                [(k, v[0], v[1], v[2], v[3], v[4]) for k, v in self.peerbuf.items()])
+            self.peerbuf.clear()
+        if self.latbuf:
+            cur.executemany(
+                "INSERT INTO lat(rpc,bucket,count) VALUES(?,?,?) "
+                "ON CONFLICT(rpc,bucket) DO UPDATE SET count=count+excluded.count",
+                [(k[0], k[1], v) for k, v in self.latbuf.items()])
+            self.latbuf.clear()
+        if self.notable_q:
+            cur.executemany(
+                "INSERT INTO notable(ts,level,logger,msg,detail) VALUES(?,?,?,?,?)",
+                self.notable_q)
+            self.notable_q.clear()
+        incr = {k[len("__incr__"):]: v for k, v in self.meta.items() if k.startswith("__incr__")}
+        for k in list(incr):
+            self.meta.pop("__incr__" + k, None)
+        plain = {}
+        for k, v in self.meta.items():
+            plain[k] = v
+        self.meta.clear()
+        for k, v in plain.items():
+            cur.execute("INSERT INTO meta(key,value) VALUES(?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, str(v)))
+        for k, v in incr.items():
+            cur.execute("INSERT INTO meta(key,value) VALUES(?,1) "
+                        "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1", (k,))
+        cur.execute("COMMIT")
+
+        self._flush_no += 1
+        # trim notable ring + old hourly buckets periodically
+        now = time.time()
+        if self._flush_no % 40 == 0 or now - self._last_trim > 3600:
+            self._last_trim = now
+            cur = self.db.cursor()
+            cur.execute("BEGIN")
+            try:
+                cur.execute("SELECT MAX(id) FROM notable")
+                row = cur.fetchone()
+                if row and row[0] and row[0] > NOTABLE_MAX + 200:
+                    cur.execute("DELETE FROM notable WHERE id <= ?", (row[0] - NOTABLE_MAX,))
+                cutoff = utc_hour_str(KEEP_HOURS)
+                cur.execute("DELETE FROM events WHERE hour < ?", (cutoff,))
+                cur.execute("DELETE FROM rpc WHERE hour < ?", (cutoff,))
+            except Exception:
+                pass
+            cur.execute("COMMIT")
+
+    # ---------------- tailing ----------------
+
+    def read_new(self):
+        """Read all new complete lines from self.f, updating self.pos."""
+        while True:
+            chunk = self.f.read(4 * 1024 * 1024)
+            if not chunk:
+                return
+            data = self.buf + chunk
+            nl = data.rfind(b"\n")
+            if nl >= 0:
+                for line in data[:nl].split(b"\n"):
+                    self.process_line(line)
+                self.buf = data[nl + 1:]
+            else:
+                self.buf = data
+            self.pos += len(chunk)
+            now = time.time()
+            if now - self._chunk_flush >= COMMIT_INTERVAL:
+                # periodic commit during long backlogs: visible progress
+                # plus a crash-safe checkpoint
+                self._chunk_flush = now
+                self.flush()
+
+    def open_with_resume(self):
+        """Open LOG_PATH honoring the persisted checkpoint."""
+        try:
+            pst = os.stat(LOG_PATH)
+        except FileNotFoundError:
+            self.log("log path missing, waiting: %s" % LOG_PATH)
+            return False
+        ck_ino = None
+        ck_off = 0
+        try:
+            row = self.db.execute("SELECT value FROM meta WHERE key='ckpt_inode'").fetchone()
+            if row:
+                ck_ino = int(row[0])
+            row = self.db.execute("SELECT value FROM meta WHERE key='ckpt_offset'").fetchone()
+            if row:
+                ck_off = int(row[0])
+        except Exception:
+            pass
+        if ck_ino is not None and ck_ino != pst.st_ino:
+            # rotated while we were down: try to finish the moved file by inode
+            self.log("checkpoint inode mismatch (ckpt=%s, live=%s); hunting moved file"
+                     % (ck_ino, pst.st_ino))
+            base = os.path.basename(LOG_PATH)
+            d = os.path.dirname(LOG_PATH)
+            for c in sorted(glob.glob(os.path.join(d, base + "*"))):
+                if c == LOG_PATH or c.endswith(".gz"):
+                    continue
+                try:
+                    if os.stat(c).st_ino == ck_ino:
+                        self.log("resuming moved file %s at %d" % (c, ck_off))
+                        with open(c, "rb") as old:
+                            old.seek(ck_off)
+                            self.f = old
+                            self.pos = ck_off
+                            self.read_new()
+                        self.rotations += 1
+                        break
+                except OSError:
+                    continue
+        self.f = open(LOG_PATH, "rb")
+        if ck_ino is not None and ck_ino == pst.st_ino and ck_off <= pst.st_size:
+            self.f.seek(ck_off)
+            self.pos = ck_off
+            self.log("resuming live file at offset %d/%d" % (ck_off, pst.st_size))
+            if pst.st_size - ck_off > 50 * 1024 * 1024:
+                # still mid-backlog after a restart
+                self._backlog_active = True
+                self.meta_set("backlog_total", pst.st_size)
+                self.meta_set("backlog_done", ck_off)
+                self.meta_set("backlog_active", 1)
+        else:
+            self.pos = 0
+            self.log("starting live file from 0 (%.1f MB)" % (pst.st_size / 1e6))
+            if pst.st_size > 50 * 1024 * 1024:
+                self._backlog_active = True
+                self.meta_set("backlog_total", pst.st_size)
+                self.meta_set("backlog_done", 0)
+                self.meta_set("backlog_active", 1)
+        return True
+
+    def run(self):
+        self.open_db()
+        # seed in-memory counters from DB so restarts keep totals accurate
+        for key, attr in (("lines_total", "lines"), ("bad_lines", "bad_lines"),
+                          ("rotations", "rotations")):
+            try:
+                row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+                if row:
+                    setattr(self, attr, int(row[0]))
+            except Exception:
+                pass
+        while True:
+            try:
+                if not self.open_with_resume():
+                    time.sleep(5)
+                    continue
+                self.follow()
+            except Exception as e:
+                self.log("tailer error: %r" % e)
+                time.sleep(5)
+
+    def follow(self):
+        last_commit = time.time()
+        eof_seen = False
+        while True:
+            st = os.fstat(self.f.fileno())
+            if st.st_size > self.pos:
+                self.read_new()
+                eof_seen = False
+            elif st.st_size < self.pos:
+                # truncated in place (copytruncate-style roll)
+                self.log("file truncated; seeking to 0")
+                self.f.seek(0)
+                self.pos = 0
+                self.buf = b""
+                self.rotations += 1
+                eof_seen = False
+            else:
+                # at EOF on this fd; check the live path for rotation
+                try:
+                    pst = os.stat(LOG_PATH)
+                    if pst.st_ino != st.st_ino:
+                        self.log("rotation detected (inode %d -> %d); drained old file"
+                                 % (st.st_ino, pst.st_ino))
+                        self.rotations += 1
+                        self.f.close()
+                        self.f = open(LOG_PATH, "rb")
+                        self.pos = 0
+                        self.buf = b""
+                        eof_seen = False
+                        if pst.st_size > 50 * 1024 * 1024:
+                            self._backlog_active = True
+                            self.meta_set("backlog_total", pst.st_size)
+                            self.meta_set("backlog_done", 0)
+                            self.meta_set("backlog_active", 1)
+                    elif not eof_seen:
+                        eof_seen = True
+                        self._backlog_active = False
+                        self.meta_set("backlog_active", 0)
+                except FileNotFoundError:
+                    pass
+            now = time.time()
+            if now - last_commit >= COMMIT_INTERVAL:
+                last_commit = now
+                self.flush()
+            if not eof_seen:
+                continue
+            time.sleep(POLL_INTERVAL)
+
+    def log(self, msg):
+        print("[siastats] %s" % msg, flush=True)
+
+
+TAILER = Tailer()
+
+
+# ---------------------------------------------------------------------------
+# hostd API poller: wallet/revenue/consensus state + per-volume traffic deltas
+# ---------------------------------------------------------------------------
+
+def _sc(hastings):
+    """hastings (int/str) -> siacoins (float)."""
+    try:
+        return int(hastings) / 1e24
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def api_call(path, body=None, timeout=10):
+    req = urllib.request.Request(API_URL + path)
+    tok = base64.b64encode((":" + API_PASS).encode()).decode()
+    req.add_header("Authorization", "Basic " + tok)
+    data = None
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+        data = json.dumps(body).encode()
+    with urllib.request.urlopen(req, data=data, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+class ApiPoller(threading.Thread):
+    """Polls hostd every API_INTERVAL seconds.
+
+    - Computes per-volume read/write sector deltas vs the previous sample and
+      accumulates them into vol_hour rows (hourly traffic per data store).
+    - Snapshots wallet / revenue / consensus / alerts state into meta.api_state
+      and appends an hourly state row (wallet + earned revenue history).
+    """
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.prev_vol = {}      # volume_id -> [reads, writes, fr, fw]
+        self._last_err_log = 0.0
+        self._wake = threading.Event()
+
+    def wake(self):
+        """Kick the poller now (used after an alert dismiss for a fast refresh)."""
+        self._wake.set()
+
+    def log(self, msg):
+        now = time.time()
+        if now - self._last_err_log > 900:
+            self._last_err_log = now
+            print("[siastats/api] %s" % msg, flush=True)
+
+    def run(self):
+        if not API_PASS:
+            return
+        time.sleep(5)
+        while True:
+            try:
+                self.poll_once()
+            except Exception as e:
+                self.log("poll failed: %r" % e)
+            self._wake.wait(API_INTERVAL)
+            self._wake.clear()
+
+    def poll_once(self):
+        hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
+        out = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+        wallet = api_call("/wallet")
+        metrics = api_call("/metrics")
+        state = api_call("/state")
+        tip = api_call("/consensus/tipstate")
+        itip = api_call("/index/tip")
+        alerts = api_call("/alerts")
+        peers = api_call("/syncer/peers")
+        settings = api_call("/settings")
+        volumes = api_call("/volumes")
+
+        out["wallet_sc"] = round(_sc(wallet.get("spendable")), 2)
+        out["immature_sc"] = round(_sc(wallet.get("immature")), 2)
+        out["unconfirmed_sc"] = round(_sc(wallet.get("unconfirmed")), 2)
+        out["address"] = wallet.get("address", "")
+
+        rev = metrics.get("revenue", {})
+        earned = rev.get("earned", {})
+        potential = rev.get("potential", {})
+        out["earned"] = {k: round(_sc(earned.get(k, 0)), 2)
+                         for k in ("rpc", "storage", "ingress", "egress")}
+        out["earned"]["total"] = round(sum(out["earned"].values()), 2)
+        out["potential"] = {k: round(_sc(potential.get(k, 0)), 2)
+                             for k in ("rpc", "storage", "ingress", "egress")}
+        out["potential"]["total"] = round(sum(out["potential"].values()), 2)
+        out["accounts"] = {
+            "active": metrics.get("accounts", {}).get("active", 0),
+            "balance_sc": round(_sc(metrics.get("accounts", {}).get("balance", 0)), 2),
+        }
+        out["version"] = state.get("version", "?")
+        out["uptime_since"] = state.get("startTime", "")
+        out["height"] = tip.get("index", {}).get("height", 0)
+        out["index_height"] = itip.get("height", 0)
+        out["synced"] = out["height"] > 0 and out["height"] == out["index_height"]
+        out["announced_height"] = (state.get("lastAnnouncement") or {}).get("index", {}).get("height", 0)
+        out["syncer_peers"] = len(peers) if isinstance(peers, list) else 0
+        out["accepting"] = settings.get("acceptingContracts", None)
+        out["net_address"] = settings.get("netAddress", "")
+        out["alerts"] = [
+            {"severity": a.get("severity", "?"), "message": a.get("message", "?"),
+             "timestamp": a.get("timestamp", ""), "id": a.get("id", "")}
+            for a in alerts] if isinstance(alerts, list) else []
+
+        vol_rows = []
+        vol_snapshot = []
+        for v in volumes:
+            vid = v.get("id")
+            reads = v.get("successfulReads", 0) or 0
+            writes = v.get("successfulWrites", 0) or 0
+            fr = v.get("failedReads", 0) or 0
+            fw = v.get("failedWrites", 0) or 0
+            prev = self.prev_vol.get(vid)
+            if prev is not None:
+                def d(cur, old):
+                    # hostd restart resets counters to 0; if the counter went
+                    # backwards, treat the current value as traffic since
+                    # the restart instead of dropping it with max(0, ...)
+                    return cur - old if cur >= old else cur
+                vol_rows.append((hour, vid, v.get("localPath", str(vid)),
+                                 d(reads, prev[0]), d(writes, prev[1]),
+                                 d(fr, prev[2]), d(fw, prev[3]),
+                                 v.get("usedSectors", 0) or 0,
+                                 v.get("totalSectors", 0) or 0))
+                if reads < prev[0] or writes < prev[1] or fr < prev[2] or fw < prev[3]:
+                    self.log("volume %s counters reset (hostd restart?)" % vid)
+            self.prev_vol[vid] = (reads, writes, fr, fw)
+            used = v.get("usedSectors", 0) or 0
+            total = v.get("totalSectors", 0) or 0
+            vol_snapshot.append({
+                "id": vid, "path": v.get("localPath", ""),
+                "used": used, "total": total,
+                "pct": round(100.0 * used / total, 1) if total else 0,
+                "failed_reads": fr, "failed_writes": fw,
+                "successful_reads": reads, "successful_writes": writes,
+                "status": v.get("status", "?"),
+            })
+        out["volumes"] = vol_snapshot
+
+        db = sqlite3.connect(DB_PATH, timeout=30)
+        cur = db.cursor()
+        cur.execute("BEGIN")
+        cur.executemany(
+            "INSERT INTO vol_hour(hour, volume_id, path, reads, writes, "
+            "failed_reads, failed_writes, used_sectors, total_sectors) "
+            "VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(hour, volume_id) DO UPDATE SET "
+            "reads=reads+excluded.reads, writes=writes+excluded.writes, "
+            "failed_reads=failed_reads+excluded.failed_reads, "
+            "failed_writes=failed_writes+excluded.failed_writes, "
+            "path=excluded.path, used_sectors=excluded.used_sectors, "
+            "total_sectors=excluded.total_sectors",
+            vol_rows)
+        cur.execute(
+            "INSERT INTO state_hour(hour, wallet, immature, unconfirmed, "
+            "earned_rpc, earned_storage, earned_ingress, earned_egress, "
+            "accounts_active, accounts_balance, height, peers) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(hour) DO UPDATE SET wallet=excluded.wallet, "
+            "immature=excluded.immature, unconfirmed=excluded.unconfirmed, "
+            "earned_rpc=excluded.earned_rpc, earned_storage=excluded.earned_storage, "
+            "earned_ingress=excluded.earned_ingress, earned_egress=excluded.earned_egress, "
+            "accounts_active=excluded.accounts_active, "
+            "accounts_balance=excluded.accounts_balance, "
+            "height=excluded.height, peers=excluded.peers",
+            (hour,
+             str(wallet.get("spendable", "0")), str(wallet.get("immature", "0")),
+             str(wallet.get("unconfirmed", "0")),
+             str(earned.get("rpc", "0")), str(earned.get("storage", "0")),
+             str(earned.get("ingress", "0")), str(earned.get("egress", "0")),
+             out["accounts"]["active"], str(metrics.get("accounts", {}).get("balance", "0")),
+             out["height"], out["syncer_peers"]))
+        cur.execute("INSERT INTO meta(key, value) VALUES('api_state', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (json.dumps(out),))
+        cur.execute("COMMIT")
+        db.close()
+
+
+APIPOLLER = ApiPoller()
+
+
+def fmt_elapsed(v):
+    if v is None:
+        return "-"
+    if v >= 1000:
+        return "%.1fs" % (v / 1000.0)
+    return "%dms" % round(v * 1000)
+
+
+def build_summary():
+    db = sqlite3.connect(DB_PATH, timeout=30)
+    db.row_factory = sqlite3.Row
+    out = {"now": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    meta = {r["key"]: r["value"] for r in db.execute("SELECT key, value FROM meta")}
+    out["meta"] = meta
+    total = meta.get("lines_total", "0")
+    out["status"] = {
+        "backlog_active": meta.get("backlog_active", "0") == "1",
+        "backlog_total": int(meta.get("backlog_total", "0") or 0),
+        "backlog_done": int(meta.get("backlog_done", "0") or 0),
+        "rate_lps": meta.get("rate_lps", "0"),
+        "lines_total": total,
+        "bad_lines": meta.get("bad_lines", "0"),
+        "rotations": meta.get("rotations", "0"),
+        "last_line_ts": meta.get("last_line_ts", ""),
+        "monitor_uptime": meta.get("monitor_uptime", "0"),
+    }
+    out["hostd"] = {
+        "version": meta.get("hostd_version", "?"),
+        "latest": meta.get("latest_version", ""),
+        "network": meta.get("network", "?"),
+        "restarts": meta.get("restarts", "0"),
+        "node_started_at": meta.get("node_started_at", ""),
+    }
+
+    out["rpc"] = [
+        {"rpc": r["rpc"], "count": r["count"],
+         "avg": (r["esum"] / r["count"]) if r["count"] else 0,
+         "max": r["emax"]}
+        for r in db.execute("SELECT rpc, count, esum, emax FROM rpc_tot ORDER BY count DESC")]
+
+    out["peers"] = [
+        dict(r) for r in db.execute(
+            "SELECT peer, reads, writes, other, first_seen, last_seen FROM peers "
+            "ORDER BY (reads + writes + other) DESC LIMIT 50")]
+
+    # hourly series (48h)
+    cutoff = utc_hour_str(48)
+    hours = {}
+    for r in db.execute(
+            "SELECT hour, rpc, SUM(count) AS c, SUM(esum) AS s FROM rpc "
+            "WHERE hour >= ? GROUP BY hour, rpc", (cutoff,)):
+        h = hours.setdefault(r["hour"], {"reads": 0, "writes": 0, "other": 0,
+                                         "r_lat_sum": 0.0, "w_lat_sum": 0.0})
+        if r["rpc"] in READ_RPCS:
+            h["reads"] += r["c"]
+            h["r_lat_sum"] += r["s"]
+        elif r["rpc"] in WRITE_RPCS:
+            h["writes"] += r["c"]
+            h["w_lat_sum"] += r["s"]
+        else:
+            h["other"] += r["c"]
+    series = []
+    for h in sorted(hours):
+        d = hours[h]
+        series.append({
+            "hour": h, "reads": d["reads"], "writes": d["writes"], "other": d["other"],
+            "read_avg_ms": round(d["r_lat_sum"] * 1000 / d["reads"], 1) if d["reads"] else None,
+            "write_avg_ms": round(d["w_lat_sum"] * 1000 / d["writes"], 1) if d["writes"] else None,
+        })
+    out["hourly"] = series
+
+    # latency histograms per rpc
+    lat = {}
+    for r in db.execute("SELECT rpc, bucket, count FROM lat"):
+        lat.setdefault(r["rpc"], [0] * len(LAT_BUCKETS))[r["bucket"]] = r["count"]
+    out["lat"] = {k: v for k, v in lat.items()}
+    out["lat_buckets"] = ["<50ms", "<100ms", "<250ms", "<500ms", "<1s", "<2s", "<5s", "<10s", "10s+"]
+
+    # non-RPC events
+    out["events"] = [
+        {"level": r["level"], "logger": r["logger"], "msg": r["msg"],
+         "count": r["count"], "last_seen": r["last_seen"]}
+        for r in db.execute(
+            "SELECT level, logger, msg, SUM(count) AS count, MAX(last_seen) AS last_seen "
+            "FROM events GROUP BY level, logger, msg ORDER BY count DESC LIMIT 60")]
+
+    day_cut = utc_hour_str(24)
+    out["levels_24h"] = {
+        r["level"]: r["count"] for r in db.execute(
+            "SELECT level, SUM(count) AS count FROM events "
+            "WHERE hour >= ? AND level IN ('error','warn') GROUP BY level", (day_cut,))}
+
+    out["notable"] = [
+        {"id": r["id"], "ts": r["ts"], "level": r["level"], "logger": r["logger"],
+         "msg": r["msg"], "detail": r["detail"]}
+        for r in db.execute(
+            "SELECT id, ts, level, logger, msg, detail FROM notable ORDER BY id DESC LIMIT 50")]
+
+    # hostd API state + per-volume traffic + wallet/revenue history
+    raw = meta.get("api_state")
+    try:
+        out["api"] = json.loads(raw) if raw else None
+    except Exception:
+        out["api"] = None
+    vh_cut = utc_hour_str(48)
+    out["vol_hourly"] = [
+        {"hour": r["hour"], "volume_id": r["volume_id"], "path": r["path"],
+         "reads": r["reads"], "writes": r["writes"],
+         "failed_reads": r["failed_reads"], "failed_writes": r["failed_writes"],
+         "used_sectors": r["used_sectors"], "total_sectors": r["total_sectors"]}
+        for r in db.execute(
+            "SELECT hour, volume_id, path, reads, writes, failed_reads, "
+            "failed_writes, used_sectors, total_sectors FROM vol_hour "
+            "WHERE hour >= ? ORDER BY hour, volume_id", (vh_cut,))]
+    out["state_history"] = [
+        {"hour": r["hour"], "wallet_sc": round(_sc(r["wallet"]), 2),
+         "immature_sc": round(_sc(r["immature"]), 2),
+         "earned_total_sc": round(_sc(r["earned_rpc"]) + _sc(r["earned_storage"])
+                                   + _sc(r["earned_ingress"]) + _sc(r["earned_egress"]), 2),
+         "height": r["height"], "peers": r["peers"]}
+        for r in db.execute(
+            "SELECT hour, wallet, immature, earned_rpc, earned_storage, "
+            "earned_ingress, earned_egress, height, peers FROM state_hour "
+            "WHERE hour >= ? ORDER BY hour", (vh_cut,))]
+
+    db.close()
+    return out
+
+
+PAGE_PATH = os.environ.get(
+    "SIASTATS_PAGE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html"))
+try:
+    with open(PAGE_PATH) as _f:
+        PAGE = _f.read()
+except Exception as _e:
+    PAGE = "<html><body>page.html missing: %s</body></html>" % _e
+
+
+def dismiss_alerts(ids):
+    """Forward alert dismissals to hostd. ids = list of hex Hash256 strings."""
+    req = urllib.request.Request(API_URL + "/alerts/dismiss",
+                                 data=json.dumps(ids).encode(), method="POST")
+    tok = base64.b64encode((":" + API_PASS).encode()).decode()
+    req.add_header("Authorization", "Basic " + tok)
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+    return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path == "/api/notable/dismiss":
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                req = json.loads(self.rfile.read(length) or b"{}")
+                db = sqlite3.connect(DB_PATH, timeout=30)
+                cur = db.cursor()
+                if isinstance(req, dict) and req.get("all"):
+                    cur.execute("DELETE FROM notable")
+                    n = cur.rowcount
+                elif (isinstance(req, dict) and isinstance(req.get("ids"), list)
+                      and req["ids"] and len(req["ids"]) <= 100
+                      and all(isinstance(i, int) for i in req["ids"])):
+                    cur.executemany("DELETE FROM notable WHERE id=?",
+                                    [(i,) for i in req["ids"]])
+                    n = len(req["ids"])
+                else:
+                    raise ValueError("body must be {\"all\":true} or {\"ids\":[...]}")
+                db.commit()
+                db.close()
+            except Exception as e:
+                self._json({"error": repr(e)}, 400)
+                return
+            self._json({"ok": True, "dismissed": n})
+        elif self.path == "/api/alerts/dismiss":
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                ids = json.loads(self.rfile.read(length) or b"[]")
+                ok_ids = (isinstance(ids, list) and 0 < len(ids) <= 100
+                          and all(isinstance(x, str) and len(x) <= 64
+                                  and all(c in "0123456789abcdef" for c in x.lower())
+                                  for x in ids))
+                if not ok_ids:
+                    raise ValueError("bad ids")
+                dismiss_alerts(ids)
+            except urllib.error.HTTPError as e:
+                self._json({"error": "hostd returned %s" % e.code}, 502)
+                return
+            except Exception as e:
+                self._json({"error": repr(e)}, 400)
+                return
+            APIPOLLER.wake()
+            self._json({"ok": True, "dismissed": len(ids)})
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/" or self.path == "/index.html":
+            body = PAGE.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, must-revalidate")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/summary":
+            try:
+                body = json.dumps(build_summary()).encode()
+            except Exception as e:
+                body = json.dumps({"error": repr(e)}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/healthz":
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+        elif self.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main():
+    if not LOG_PATH:
+        print("[siastats] SIASTATS_LOG is required: point it at hostd's log file "
+              "(JSON lines, e.g. /path/to/hostd-data/hostd.log)", flush=True)
+        sys.exit(1)
+    if not API_PASS:
+        print("[siastats] SIASTATS_API_PASS not set - hostd API state disabled "
+              "(wallet, volumes, revenue, alerts unavailable)", flush=True)
+    TAILER.start()
+    APIPOLLER.start()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("[siastats] dashboard on http://0.0.0.0:%d/  log=%s" % (PORT, LOG_PATH), flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
