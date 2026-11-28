@@ -51,7 +51,7 @@ tr:hover td{background:#1c2129}
 <div class="progress" id="backlog-wrap" style="display:none"><div id="backlog-bar" style="width:0%"></div></div>
 <div class="grid" id="cards"></div>
 <div class="panel"><h2>RPC traffic &mdash; last 48 hours (reads blue / writes purple / other grey)</h2><div id="hourly"></div></div>
-<div class="panel"><h2>hostd state &mdash; live API <span id="api-sync" class="chip">...</span></h2><div class="grid" id="state-cards"></div><div id="alerts"></div></div>
+<div class="panel"><h2>hostd state &mdash; live API <span id="api-sync" class="chip">...</span></h2><div class="grid" id="state-cards"></div><div class="grid" id="contract-cards" style="display:none;grid-template-columns:repeat(5,1fr);margin-top:10px"></div><div id="alerts"></div></div>
 <div class="panel"><h2>Data-store read/write traffic &mdash; sectors per hour (reads blue / writes purple), last 48h</h2><div id="vol-charts" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px"></div>
 <table id="vol-table"><thead><tr><th>volume</th><th class="num">used sectors</th><th class="num">total</th><th class="num">full</th><th class="num">failed reads</th><th class="num">failed writes</th><th>status</th></tr></thead><tbody></tbody></table></div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
@@ -121,14 +121,16 @@ function render(d){
    ['syncer peers',a.syncer_peers],
    ['block height',(a.height||0).toLocaleString()],
    ['accepting',a.accepting?'<span class="ok">yes</span>':'<span class="err">no</span>']];
-  const cc=a.contracts;
+  const cc=a.contracts, cdiv=$('contract-cards');
   if(cc){
-   cards2.push(['active contracts',sc(cc.active)+' <small>total '+sc(cc.total)+'</small>'],
-   ['renewed',sc(cc.renewed)],
-   ['successful',sc(cc.successful)],
-   ['failed',sc(cc.failed)],
-   ['pending',sc(cc.pending)+' <small>rejected '+sc(cc.rejected)+'</small>']);
-  }
+   cdiv.style.display='grid';
+   cdiv.innerHTML=[['active contracts',sc(cc.active)+' <small>total '+sc(cc.total)+'</small>'],
+    ['renewed',sc(cc.renewed)],
+    ['successful',sc(cc.successful)],
+    ['failed',sc(cc.failed)],
+    ['pending',sc(cc.pending)+' <small>rejected '+sc(cc.rejected)+'</small>']]
+    .map(c=>card(c[0],c[1])).join('');
+  }else{cdiv.style.display='none';cdiv.innerHTML='';}
   $('state-cards').innerHTML=cards2.map(c=>card(c[0],c[1])).join('');
   const achip=$('api-sync');
   achip.className='chip '+(a.synced?'live':'catch');
