@@ -95,7 +95,7 @@ function render(d){
  cards+=card('lines parsed',fmt(+s.lines_total)+` <small>bad ${s.bad_lines}</small>`);
  $('cards').innerHTML=cards;
  // hourly chart
- const hv=d.hourly;maxHour=Math.max(1,...hv.map(h=>Math.max(h.reads,h.writes,h.other)));
+ const hv=d.hourly;maxHour=Math.max(1,...hv.map(h=>h.reads+h.writes+h.other));
  const W=1000,H=160,bw=Math.max(1,Math.floor(W/48)-2);
  let svg=`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" width="100%" height="${H}">`;
  hv.forEach((h,i)=>{
@@ -148,7 +148,7 @@ function render(d){
   let html='';
   Object.keys(byVol).map(Number).sort((x,y)=>x-y).forEach(vid=>{
    const v=byVol[vid],W=300,H=80,n=hours.length,bw=Math.max(1,Math.floor(W/n)-1);
-   let mx=1;hours.forEach(h=>{const r=v.series[h];if(r)mx=Math.max(mx,r.reads,r.writes);});
+   let mx=1;hours.forEach(h=>{const r=v.series[h];if(r)mx=Math.max(mx,r.reads+r.writes);});
    let svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none">`;
    hours.forEach((h,i)=>{
     const r=v.series[h];if(!r)return;
