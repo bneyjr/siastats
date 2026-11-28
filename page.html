@@ -121,6 +121,14 @@ function render(d){
    ['syncer peers',a.syncer_peers],
    ['block height',(a.height||0).toLocaleString()],
    ['accepting',a.accepting?'<span class="ok">yes</span>':'<span class="err">no</span>']];
+  const cc=a.contracts;
+  if(cc){
+   cards2.push(['active contracts',sc(cc.active)+' <small>total '+sc(cc.total)+'</small>'],
+   ['renewed',sc(cc.renewed)],
+   ['successful',sc(cc.successful)],
+   ['failed',sc(cc.failed)],
+   ['pending',sc(cc.pending)+' <small>rejected '+sc(cc.rejected)+'</small>']);
+  }
   $('state-cards').innerHTML=cards2.map(c=>card(c[0],c[1])).join('');
   const achip=$('api-sync');
   achip.className='chip '+(a.synced?'live':'catch');

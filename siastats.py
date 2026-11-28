@@ -703,6 +703,19 @@ class ApiPoller(threading.Thread):
             })
         out["volumes"] = vol_snapshot
 
+        # v2 contract counts by state — one cheap count query per state
+        try:
+            cts = {}
+            for st in ("pending", "rejected", "active",
+                       "renewed", "successful", "failed"):
+                r = api_call("/v2/contracts", body={"statuses": [st], "limit": 1})
+                cts[st] = int(r.get("count", 0))
+            cts["total"] = int(
+                api_call("/v2/contracts", body={"limit": 1}).get("count", 0))
+            out["contracts"] = cts
+        except Exception as e:
+            self.log("contract counts poll failed: %s" % e)
+
         db = sqlite3.connect(DB_PATH, timeout=30)
         cur = db.cursor()
         cur.execute("BEGIN")
