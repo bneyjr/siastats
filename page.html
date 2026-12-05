@@ -36,6 +36,9 @@ tr:hover td{background:#1c2129}
 .dismiss{float:right;cursor:pointer;color:var(--err);margin-left:10px;font-weight:700;font-size:14px;padding:1px 8px;border:1px solid var(--err);border-radius:5px;background:rgba(248,81,73,.08)}
 .dismiss:hover{background:rgba(248,81,73,.25)}
 .dismissall{font-size:11px;color:var(--err);cursor:pointer;text-decoration:underline;margin-left:12px}
+.winbtn{display:inline-block;padding:3px 10px;margin:0 6px 8px 0;border:1px solid var(--border);border-radius:6px;cursor:pointer;font-size:11px;color:var(--dim);user-select:none}
+.winbtn:hover{color:var(--fg)}
+.winbtn.active{background:#0f2e18;color:var(--acc);border-color:var(--acc);font-weight:700}
 .alrow{font-size:12px;padding:2px 0}
 .progress{height:10px;background:#21262d;border-radius:5px;overflow:hidden;margin:8px 0}
 .progress>div{height:100%;background:linear-gradient(90deg,#d29922,#58a6ff)}
@@ -51,6 +54,7 @@ tr:hover td{background:#1c2129}
 <div class="progress" id="backlog-wrap" style="display:none"><div id="backlog-bar" style="width:0%"></div></div>
 <div class="grid" id="cards"></div>
 <div class="panel"><h2>RPC traffic &mdash; last 48 hours (reads blue / writes purple / other grey)</h2><div id="hourly"></div></div>
+<div class="panel"><h2>RHP4 transport mix &mdash; RPC successes per day, log scale (quic green / siamux blue) <span id="xport-chip" class="chip" style="float:right;margin-left:0">...</span></h2><div id="xport"></div></div>
 <div class="panel"><h2>hostd state &mdash; live API <span id="api-sync" class="chip">...</span></h2><div class="grid" id="state-cards"></div><div class="grid" id="contract-cards" style="display:none;grid-template-columns:repeat(5,1fr);margin-top:10px"></div><div id="alerts"></div></div>
 <div class="panel"><h2>Data-store read/write traffic &mdash; sectors per hour (reads blue / writes purple), last 48h</h2><div id="vol-charts" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px"></div>
 <table id="vol-table"><thead><tr><th>volume</th><th class="num">used sectors</th><th class="num">total</th><th class="num">full</th><th class="num">failed reads</th><th class="num">failed writes</th><th>status</th></tr></thead><tbody></tbody></table></div>
@@ -71,6 +75,7 @@ const fmt=n=>n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(
 function card(k,v){return `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`}
 let maxHour=0;
 function render(d){
+ window.__last=d;
  const s=d.status;
  // status chip
  const chip=$('status-chip');
@@ -108,12 +113,48 @@ function render(d){
  for(let i=0;i<hv.length;i+=8){svg+=`<text x="${i*(W/48)+4}" y="${H-5}" fill="#8b949e" font-size="10">${hv[i].hour.slice(5,10)}</text>`}
  svg+='</svg>';
  $('hourly').innerHTML=svg;
+ // RHP4 transport mix — line graph, daily grain, full history (log-scale Y)
+ const xp=(d.xport||{}).daily||[];
+ if(xp.length>1){
+  const XW=1000,XH=170,xn=xp.length;
+  const mx=Math.max(1,...xp.map(r=>Math.max(r.quic,r.siamux)));
+  const lgTop=Math.log10(mx+1);
+  const Y=v=>XH-24-(Math.log10(Math.max(v,0)+1)/lgTop)*(XH-40);
+  const X=i=>i*(XW/(xn-1));
+  const pts=k=>xp.map((r,i)=>X(i).toFixed(1)+','+Y(r[k]).toFixed(1)).join(' ');
+  let svg2='<svg viewBox="0 0 '+XW+' '+XH+'" preserveAspectRatio="none" width="100%" height="'+XH+'">';
+  for(let p=0;p<=Math.ceil(lgTop);p++){
+   const vy=Y(Math.pow(10,p));
+   if(vy>8){
+    svg2+='<line x1="0" x2="'+XW+'" y1="'+vy.toFixed(1)+'" y2="'+vy.toFixed(1)+'" stroke="#30363d" stroke-width="1" opacity="0.45" vector-effect="non-scaling-stroke"/>';
+    svg2+='<text x="2" y="'+(vy-3).toFixed(1)+'" fill="#8b949e" font-size="9">'+fmt(Math.pow(10,p))+'</text>';
+   }
+  }
+  svg2+='<polyline points="'+pts('siamux')+'" fill="none" stroke="#58a6ff" stroke-width="2" vector-effect="non-scaling-stroke"><title>siamux</title></polyline>';
+  svg2+='<polyline points="'+pts('quic')+'" fill="none" stroke="#3fb950" stroke-width="2" vector-effect="non-scaling-stroke"><title>quic</title></polyline>';
+  const cw=XW/xn;
+  xp.forEach((r,i)=>{
+   const t=r.day+'\nquic: '+fmt(r.quic)+' ('+r.quic_pct+'%)\nsiamux: '+fmt(r.siamux)+'\nother: '+fmt(r.other||0);
+   svg2+='<rect x="'+(i*cw).toFixed(1)+'" y="0" width="'+cw.toFixed(1)+'" height="'+(XH-24)+'" fill="transparent"><title>'+t+'</title></rect>';
+  });
+  for(let i=0;i<xn;i+=Math.max(1,Math.ceil(xn/8))) svg2+='<text x="'+(X(i)+2).toFixed(1)+'" y="'+(XH-8)+'" fill="#8b949e" font-size="10">'+xp[i].day.slice(5)+'</text>';
+  svg2+='<text x="'+(XW-4)+'" y="14" fill="#8b949e" font-size="10" text-anchor="end">log scale &middot; peak '+fmt(mx)+'/day</text>';
+  svg2+='</svg>';
+  $('xport').innerHTML=svg2;
+  const last=xp[xp.length-1];
+  const xchip=$('xport-chip');
+  xchip.className='chip live';
+  xchip.textContent=last.day+': quic '+last.quic_pct+'% of RPCs';
+ }else{
+  $('xport').innerHTML='<span style="color:var(--dim);font-size:12px">collecting transport data&hellip;</span>';
+  $('xport-chip').textContent='...';
+ }
  // hostd API state
  const a=d.api;
  if(a){
   const sc=n=>Number(n||0).toLocaleString('en-US',{maximumFractionDigits:0});
   const cards2=[
-   ['wallet',sc(a.wallet_sc)+' <small>SC</small>'],
+   ['wallet',sc((a.wallet_sc||0)+(a.unconfirmed_sc||0))+' <small>SC</small><div style="font-size:10px;color:var(--dim);margin-top:2px">spendable '+sc(a.wallet_sc)+' &middot; unconfirmed +'+sc(a.unconfirmed_sc||0)+'</div>'],
    ['immature',sc(a.immature_sc)+' <small>SC</small>'],
    ['earned revenue',sc(a.earned.total)+' <small>SC</small>'],
    ['potential revenue',sc(a.potential.total)+' <small>SC</small>'],
@@ -174,21 +215,26 @@ function render(d){
    const p=v.total?v.used/v.total*100:0;
    return `<tr><td>${esc(v.path)}</td><td class="num">${v.used.toLocaleString()}</td><td class="num">${v.total.toLocaleString()}</td><td class="num">${v.pct}%<div class="bar" style="width:${p}%;display:block;background:${p>90?'var(--err)':'var(--acc)'}"></div></td><td class="num">${v.failed_reads}</td><td class="num">${v.failed_writes}</td><td>${esc(v.status)}</td></tr>`}).join('');
  }else{$('vol-charts').innerHTML='<span style="color:var(--dim)">collecting volume samples (needs two poll cycles)&hellip;</span>';}
- // latency
+ // latency distribution — selectable time window
+ if(!window.__latw)window.__latw='all';
+ const LWDEFS=[['5m','5 min'],['1h','1 hour'],['6h','6 hours'],['24h','24 hours'],['48h','48 hours'],['all','all time']];
+ const lbtns=LWDEFS.map(([k,t])=>`<span class="winbtn${window.__latw===k?' active':''}" data-lw="${k}" title="latency distribution, last ${t}">${t}</span>`).join('');
+ const lsrc=window.__latw==='all'?d.lat:((d.lat_win||{})[window.__latw]||null);
  const groups=[['ReadSector','reads'],['WriteSector','writes'],['AppendSectors','appends']];
  let lat='';
  groups.forEach(([name,label])=>{
-   const arr=d.lat[name];if(!arr)return;
+   const arr=lsrc&&lsrc[name];if(!arr)return;
    const tot=arr.reduce((a,b)=>a+b,0);if(!tot)return;
    const mx=Math.max(...arr);
-   lat+=`<div style="margin-bottom:10px"><b style="font-size:12px">${label}</b>`;
+   lat+=`<div style="margin-bottom:10px"><b style="font-size:12px">${label}</b> <span style="font-size:11px;color:var(--dim)">${fmt(tot)} RPCs in window</span>`;
    arr.forEach((c,i)=>{
      const w=100*c/mx;
      lat+=`<div class="bar-wrap" style="height:16px"><span style="width:44px;color:var(--dim);font-size:11px">${d.lat_buckets[i]}</span><div class="bar ${name==='ReadSector'?'':'w'}" style="width:${w}%"></div><span style="font-size:11px;color:var(--dim)">${fmt(c)} (${(100*c/tot).toFixed(1)}%)</span></div>`;
    });
    lat+='</div>';
  });
- $('lat').innerHTML=lat||'<span style="color:var(--dim)">no data yet</span>';
+ $('lat').innerHTML=`<div style="margin-bottom:8px">${lbtns}</div>`+(lat||`<span style="color:var(--dim);font-size:12px">${window.__latw==='all'?'no data yet':'no data in the last '+LWDEFS.find(x=>x[0]===window.__latw)[1]}</span>`);
+ document.querySelectorAll('#lat .winbtn').forEach(b=>b.onclick=()=>{window.__latw=b.dataset.lw;render(window.__last);});
  // notable
  $('notable').querySelector('tbody').innerHTML=d.notable.map(n=>{
    const cls=n.level==='error'?'err':n.level==='warn'?'warn':'ok';

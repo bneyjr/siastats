@@ -16,7 +16,13 @@ root@yourhost:~# python3 siastats.py   # one thread tails the log, one serves HT
 ## What you get
 
 - **RPC traffic** — 48-hour chart of sector reads/writes per hour, per-RPC-type
-  totals, latency histograms (p50-style buckets), max latency outliers
+  totals, max latency outliers
+- **Latency distribution** — per-RPC latency histograms with selectable
+  windows: **last 5 min / 1 hour / 6 hours / 24 hours / 48 hours / all time**
+  (the 48h window backfills from rotated log history, compressed backups
+  included)
+- **RHP4 transport mix** — daily RPC successes per transport (QUIC/WebTransport
+  vs siamux) on a log-scale line chart
 - **Top peers** — sortable table of renter IPs (octet-correct IP sort),
   reads/writes/other per peer, first/last seen
 - **Per data-store traffic** — per-volume hourly read/write sector charts from
@@ -40,9 +46,34 @@ Stats survive **any** way you roll the log:
   committed to SQLite every few seconds
 - If a roll happens while the monitor is down, the moved file is found by inode
   and finished before the live file is started
+- **hostd v2.13+ built-in rotation** (lumberjack: `log.file.maxSize` MB,
+  `hostd-<timestamp>.log[.gz]` backups) is handled both live (fd drain) and
+  at restart (the moved-file hunt knows the new backup names). Compressed
+  backups can't be resumed by inode — import them with `backfill_lat.py`
+  instead (see below).
 
-A ledger test (`tools/rot-test.sh`) exercises both roll styles plus a
-kill/restart and asserts exact line counts at each step.
+A ledger test (`tests/`) exercises the roll styles, chunk-boundary lines,
+checkpoint stops and kill/restart, asserting exact line counts at each step.
+
+## One-time history import
+
+`backfill_lat.py` folds past logs into the windowed latency histograms —
+including v2.13's compressed `hostd-<timestamp>.log.gz` backups (streamed,
+never decompressed to disk). Safe to re-run any time: counts are written with
+REPLACE upserts, scanning stops exactly at the agent's checkpoint, and files
+whose mtime predates the window are skipped. Run it while the agent is
+stopped; the agent resumes at the same checkpoint, so no line is counted
+twice:
+
+```bash
+systemctl stop siastats
+SIASTATS_LOG=/path/to/sia-data/hostd.log SIASTATS_DB=/path/to/stats.db \
+  python3 backfill_lat.py          # LAT_BACKFILL_MINUTES=49*60 by default
+systemctl start siastats
+```
+
+`backfill_xport.py` does the same one-time import for the transport-mix
+chart from uncompressed rotated logs.
 
 ## Quick start
 
@@ -106,7 +137,8 @@ Raw log lines are never stored — everything is folded into per-hour buckets
 and all-time totals at parse time. A multi-GB log becomes a few MB of SQLite:
 
 - Hourly aggregates: kept 1 year, then trimmed
-- All-time totals, per-peer totals, latency histograms: never trimmed
+- Minute-grain latency (`lat_min`, backs the 5m/1h windows): kept ~49 hours
+- All-time totals, per-peer totals, all-time latency histograms: never trimmed
 - Recent-events ring: last 600 events, dismissable
 
 ## Security notes
@@ -124,11 +156,16 @@ and all-time totals at parse time. A multi-GB log becomes a few MB of SQLite:
 - `page.html` — shared dashboard UI (used by agent and hub)
 - `hub.py` — consolidated multi-node front end
 - `hub-nodes.json` — hub node list
+- `backfill_lat.py` — one-time history import for the windowed latency
+  histograms (reads compressed v2.13 rotation backups; idempotent)
+- `backfill_xport.py` — one-time history import for the transport-mix chart
 - `SYSTEM.md` — full system documentation: architecture, data model, internals, ops runbook
 - `assets/` — favicon source + design notes
 - `deploy/` — example systemd units
 - `tools/rot-test.sh` — log-rotation ledger test (run against a synthetic log, never your real one)
 - `tools/rebuild-notable.py` — rebuild the recent-events ring from log history
+- `tests/` — ledger + boundary + window tests (latency windows, backfill
+  checkpoint stops, transport accounting); stdlib-only, run directly
 
 ## License
 

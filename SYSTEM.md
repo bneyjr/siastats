@@ -62,7 +62,7 @@ Three threads:
    metric never forks into two tables.
 3. **Buffers** — parsed lines increment in-memory dicts
    (`events`, per-hour RPC buckets, per-peer totals, latency histogram
-   buckets, notable-event queue).
+   buckets — all-time **and** minute-grained — notable-event queue).
 4. **Commit** — every 5 seconds (and mid-backlog, same interval) buffers are
    flushed with `INSERT ... ON CONFLICT DO UPDATE` in one SQLite
    transaction, together with the checkpoint. Counters are seeded from the
@@ -77,8 +77,13 @@ The tailer **holds the file descriptor** while following:
 | New data | `fstat(fd).st_size > pos` | read in 4 MB chunks, split at last `\n`, keep partial in buffer |
 | Roll: `mv` + new file | `stat(path).st_ino != fstat(fd).st_ino` | drain old fd to EOF first, then reopen path from byte 0 |
 | Roll: copytruncate | `st_size < pos` | seek(0) on the same fd; pre-truncate content was already counted |
-| Roll while agent down | checkpoint inode ≠ live inode on resume | glob `log.*` (skip `.gz`), find the moved file **by inode**, finish it, then start live file |
+| Roll while agent down | checkpoint inode ≠ live inode on resume | glob `log.*` **and** `hostd-<timestamp>.log` (v2.13 lumberjack names; skip `.gz`), find the moved file **by inode**, finish it, then start live file |
+| v2.13 lumberjack rotation (live) | same inode change as `mv`+new | same drain path; backup file is never touched |
 | Agent restart | checkpoint `(inode, line-aligned offset)` | `pos - len(buf)` is committed, so resume never lands mid-line |
+
+A backup that lumberjack has already **compressed** is a different inode —
+unrecoverable by the hunt. That gap is covered by re-running
+`backfill_lat.py`, whose REPLACE upserts make a re-import idempotent.
 
 ### 2.3 ApiPoller (hostd state)
 
@@ -106,7 +111,7 @@ dropped by `max(0, cur-prev)`, and the reset is logged.
 | Route | Method | Purpose |
 |---|---|---|
 | `/` | GET | dashboard (`page.html`, `Cache-Control: no-store`) |
-| `/api/summary` | GET | everything the UI needs, built from SQL group-bys |
+| `/api/summary` | GET | everything the UI needs, built from SQL group-bys — including `lat_win`: per-RPC latency histograms for each window (5m/1h/6h/24h/48h), summed from `lat_min`. Windows ride in the payload rather than a query param so the hub's 5s-cached proxy serves them unchanged |
 | `/api/alerts/dismiss` | POST | `["<hex id>", ...]` → forwarded to hostd; wakes the poller for an instant refresh |
 | `/api/notable/dismiss` | POST | `{"ids":[..]}` or `{"all":true}` → deletes display-ring rows only |
 | `/healthz` | GET | liveness |
@@ -120,14 +125,16 @@ dropped by `max(0, cur-prev)`, and the reset is logged.
 | `rpc` | hour × rpc × peer | hourly RPC traffic per renter |
 | `rpc_tot` | rpc type | all-time counts, latency sum/max |
 | `peers` | peer IP | all-time reads/writes/other, first/last seen |
-| `lat` | rpc × bucket | latency histogram (<50ms … 10s+) |
+| `lat` | rpc × bucket | all-time latency histogram (<50ms … 10s+) |
+| `lat_min` | minute × rpc × bucket | windowed latency histograms (5m/1h/6h/24h/48h); trimmed after ~49 h |
 | `notable` | row (ring, last 600) | recent errors/warnings/events feed — **display only** |
 | `vol_hour` | hour × volume | per-volume sector read/write deltas + last fill snapshot |
 | `state_hour` | hour | wallet / earned-revenue history (last sample of each hour) |
 
 **Retention** — hourly aggregates (`events`, `rpc`) trimmed after 1 year;
-all-time tables (`rpc_tot`, `peers`, `lat`) never trimmed; `notable` is a
-600-row ring. `state_hour`/`vol_hour` grow slowly (~rows = 24 × node-days).
+`lat_min` after ~49 hours (it only backs the 48h window); all-time tables
+(`rpc_tot`, `peers`, `lat`) never trimmed; `notable` is a 600-row ring.
+`state_hour`/`vol_hour` grow slowly (~rows = 24 × node-days).
 
 **Invariants** — `notable` is derivable from the log: if it is ever wiped
 (`tools/rebuild-notable.py` re-scans and rebuilds it). Aggregate tables are
@@ -143,6 +150,10 @@ SVG). All rendering happens client-side from `/api/summary`:
   **offline** so stale data is obvious.
 - All fetches go through `window.BASE` — unset on the standalone agent,
   `/n/<id>` when served by the hub. The same file powers both.
+- The latency panel has a window selector (5 min / 1 hour / 6 hours /
+  24 hours / 48 hours / all time). The choice lives in `window.__latw` and
+  survives auto-refresh ticks; clicking re-renders instantly from the last
+  fetched snapshot (`window.__last`) instead of waiting for the next tick.
 - Dismiss controls (alerts + recent events) are prominent by design
   (red, bordered) and re-bind after every refresh cycle.
 - Sortable tables: click header to toggle ▾/▴; IP columns compare as
@@ -184,8 +195,11 @@ counters continue from the DB, the hub re-caches within one interval.
 | Roll the log (any style) | Nothing to do. Ledger-test it on a synthetic log with `tools/rot-test.sh`. |
 | hostd restarts | Volume counters reset — handled (see 2.3). hostd re-raises recurring alerts (e.g. version check) after dismissal — that's the daemon. |
 | Agent crash/reboot | systemd restarts it; resume from checkpoint; totals preserved. |
-| Verify ingestion accuracy | `head -c $CKPT_OFFSET hostd.log | wc -l` must equal the reported `lines_total` at that offset. |
+| Import history into the latency windows | `backfill_lat.py` (agent stopped; env: `SIASTATS_LOG`, `SIASTATS_DB`, optional `LAT_BACKFILL_MINUTES`). Idempotent REPLACE upserts; stops exactly at the agent's checkpoint; scans v2.13 compressed backups via gzip stream; skips files whose mtime predates the window. |
+| Import history into the transport-mix chart | `backfill_xport.py` — same pattern, from uncompressed rotated logs. |
+| Verify ingestion accuracy | `head -c $CKPT_OFFSET hostd.log \| wc -l` must equal the reported `lines_total` at that offset. |
 | Verify a UI deploy | DOM assertions in a real browser (chart `<rect>` counts, tab presence, computed styles) — not screenshots, which viewport-crop long pages. |
+| Run the test suite | `python3 tests/test_lat_windows.py` (window mapping, trim cutoff, tailer end-to-end, restart-resume), `tests/test_lat_backfill_boundary.py` + `tests/test_backfill_boundary.py` (checkpoint-exact stops, chunk-straddle, idempotent re-runs), `tests/test_xport_ledger.py` (transport accounting). All stdlib-only, no fixtures to build. |
 | Rebuild the events feed | `tools/rebuild-notable.py` (display ring only; aggregates unaffected). |
 
 ## 8. Security posture

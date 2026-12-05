@@ -103,7 +103,7 @@ def hub_js():
    return `<div class="nodecard" onclick="window.__selectTab && __selectTab('${n.id}')">
     <h2 style="font-size:15px;color:var(--fg);margin-bottom:8px">${esc2(n.label)} ${chip} ${sync}</h2>
     <div class="grid">
-     <div class="card"><div class="k">wallet</div><div class="v">${sc(a.wallet_sc)} <small>SC</small></div></div>
+     <div class="card"><div class="k">wallet</div><div class="v">${sc((a.wallet_sc||0)+(a.unconfirmed_sc||0))} <small>SC</small><div style="font-size:10px;color:var(--dim)">spendable ${sc(a.wallet_sc)} &middot; unconfirmed +${sc(a.unconfirmed_sc||0)}</div></div></div>
      <div class="card"><div class="k">earned revenue</div><div class="v">${sc(a.earned&&a.earned.total)} <small>SC</small></div></div>
      <div class="card"><div class="k">ingest rate</div><div class="v">${esc2(s.rate_lps||'0')} <small>lines/s</small></div></div>
      <div class="card"><div class="k">errors 24h</div><div class="v" style="color:${errs?'var(--err)':'inherit'}">${errs}</div></div>

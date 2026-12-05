@@ -71,7 +71,10 @@ def _num(s, key):
         return None
     i += len(k)
     j = i
-    while j < len(s) and (s[j].isdigit() or s[j] == "." or s[j] == "-"):
+    # digits, '.', '-', '+', and exponent 'e'/'E' — Go emits e-notation for
+    # sub-microsecond elapsed values (e.g. 9.41e-05); stopping at 'e' turned
+    # those into multi-second values and mis-bucketed the latency histogram
+    while j < len(s) and (s[j].isdigit() or s[j] in ".-eE+"):
         j += 1
     try:
         return float(s[i:j])
@@ -86,6 +89,11 @@ def _hour(ts):
 def utc_hour_str(hours_ago):
     """ISO hour string 'hours_ago' hours in the PAST. Positive = past."""
     return (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H")
+
+
+def utc_minute_str(minutes_ago):
+    """ISO minute string 'minutes_ago' minutes in the PAST. Positive = past."""
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M")
 
 
 SCHEMA = """
@@ -106,6 +114,12 @@ CREATE TABLE IF NOT EXISTS peers(
 CREATE TABLE IF NOT EXISTS lat(
     rpc TEXT, bucket INTEGER, count INTEGER,
     PRIMARY KEY(rpc, bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS lat_min(
+    minute TEXT, rpc TEXT, bucket INTEGER, count INTEGER,
+    PRIMARY KEY(minute, rpc, bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS xport_hour(
+    hour TEXT, logger TEXT, count INTEGER,
+    PRIMARY KEY(hour, logger)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS notable(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT, level TEXT, logger TEXT, msg TEXT, detail TEXT);
@@ -139,6 +153,8 @@ class Tailer(threading.Thread):
         self.rpctot = {}   # rpc -> [count, esum, emax]
         self.peerbuf = {}  # peer -> [reads, writes, other, first_seen, last_seen]
         self.latbuf = {}   # (rpc,bucket) -> count
+        self.latmin = {}   # (minute,rpc,bucket) -> count  (windowed latency)
+        self.xportbuf = {} # (hour,logger) -> count  (RHP4 transport mix)
         self.notable_q = []
         self.meta = {}     # pending meta upserts
         # counters
@@ -172,12 +188,13 @@ class Tailer(threading.Thread):
                 rpc = _x(s, "rpc")
                 peer = _x(s, "peerAddress")
                 el = _num(s, "elapsed")
+                lg = _x(s, "logger")
                 if rpc is not None and peer is not None and el is not None:
                     if peer.startswith("["):
                         peer = peer[1:peer.find("]")]
                     elif ":" in peer:
                         peer = peer.rsplit(":", 1)[0]
-                    self.bump_rpc(ts, rpc, peer, el)
+                    self.bump_rpc(ts, rpc, peer, el, lg)
                     self.last_ts = ts
                     return
         # slow path
@@ -204,7 +221,7 @@ class Tailer(threading.Thread):
             except (TypeError, ValueError):
                 el = 0.0
             if rpc:
-                self.bump_rpc(ts, rpc, peer, el)
+                self.bump_rpc(ts, rpc, peer, el, lg)
                 self.last_ts = ts if ts else self.last_ts
                 return
         self.bump_event(ts, lvl, lg, msg)
@@ -231,8 +248,10 @@ class Tailer(threading.Thread):
             if len(self.notable_q) > 200:
                 self.notable_q = self.notable_q[-200:]
 
-    def bump_rpc(self, ts, rpc, peer, el):
+    def bump_rpc(self, ts, rpc, peer, el, lg="-"):
         h = _hour(ts)
+        xk = (h, lg or "?")
+        self.xportbuf[xk] = self.xportbuf.get(xk, 0) + 1
         k = (h, rpc, peer)
         b = self.rpcbuf.get(k)
         if b is None:
@@ -251,6 +270,10 @@ class Tailer(threading.Thread):
         for i, edge in enumerate(LAT_BUCKETS):
             if el < edge:
                 self.latbuf[(rpc, i)] = self.latbuf.get((rpc, i), 0) + 1
+                mk = (ts or "")[:16]  # 'YYYY-MM-DDTHH:MM'
+                if mk:
+                    lk = (mk, rpc, i)
+                    self.latmin[lk] = self.latmin.get(lk, 0) + 1
                 break
         p = self.peerbuf.get(peer)
         if p is None:
@@ -362,6 +385,18 @@ class Tailer(threading.Thread):
                 "ON CONFLICT(rpc,bucket) DO UPDATE SET count=count+excluded.count",
                 [(k[0], k[1], v) for k, v in self.latbuf.items()])
             self.latbuf.clear()
+        if self.latmin:
+            cur.executemany(
+                "INSERT INTO lat_min(minute,rpc,bucket,count) VALUES(?,?,?,?) "
+                "ON CONFLICT(minute,rpc,bucket) DO UPDATE SET count=count+excluded.count",
+                [(k[0], k[1], k[2], v) for k, v in self.latmin.items()])
+            self.latmin.clear()
+        if self.xportbuf:
+            cur.executemany(
+                "INSERT INTO xport_hour(hour,logger,count) VALUES(?,?,?) "
+                "ON CONFLICT(hour,logger) DO UPDATE SET count=count+excluded.count",
+                [(k[0], k[1], v) for k, v in self.xportbuf.items()])
+            self.xportbuf.clear()
         if self.notable_q:
             cur.executemany(
                 "INSERT INTO notable(ts,level,logger,msg,detail) VALUES(?,?,?,?,?)",
@@ -397,6 +432,10 @@ class Tailer(threading.Thread):
                 cutoff = utc_hour_str(KEEP_HOURS)
                 cur.execute("DELETE FROM events WHERE hour < ?", (cutoff,))
                 cur.execute("DELETE FROM rpc WHERE hour < ?", (cutoff,))
+                cur.execute("DELETE FROM xport_hour WHERE hour < ?", (cutoff,))
+                # minute-grain latency only backs the 48h window; keep a 49h pad
+                cur.execute("DELETE FROM lat_min WHERE minute < ?",
+                            (utc_minute_str(49 * 60),))
             except Exception:
                 pass
             cur.execute("COMMIT")
@@ -448,8 +487,16 @@ class Tailer(threading.Thread):
             self.log("checkpoint inode mismatch (ckpt=%s, live=%s); hunting moved file"
                      % (ck_ino, pst.st_ino))
             base = os.path.basename(LOG_PATH)
+            stem = base[:-4] if base.endswith(".log") else base
             d = os.path.dirname(LOG_PATH)
-            for c in sorted(glob.glob(os.path.join(d, base + "*"))):
+            # old-style rotations match base+"*"; v2.13 lumberjack renames
+            # the live file to hostd-<timestamp>.log before compressing —
+            # include those names so a restart during a rotation can still
+            # drain the moved file (compressed .gz backups stay skipped by
+            # design: the gzip file is a different inode, unrecoverable here)
+            moved = sorted(glob.glob(os.path.join(d, base + "*"))) + \
+                sorted(glob.glob(os.path.join(d, stem + "-*.log")))
+            for c in moved:
                 if c == LOG_PATH or c.endswith(".gz"):
                     continue
                 try:
@@ -767,6 +814,27 @@ def fmt_elapsed(v):
     return "%dms" % round(v * 1000)
 
 
+LAT_WINDOWS = {"5m": 5, "1h": 60, "6h": 360, "24h": 1440, "48h": 2880}
+
+
+def build_lat_windows(db):
+    """Per-rpc latency histograms for each named window, from lat_min.
+
+    Windows are inclusive of the running minute; positive deltas only
+    (utc_minute_str contract: positive = past).
+    """
+    wins = {}
+    for name, minutes in LAT_WINDOWS.items():
+        cutoff = utc_minute_str(minutes)
+        w = {}
+        for r in db.execute(
+                "SELECT rpc, bucket, SUM(count) FROM lat_min "
+                "WHERE minute >= ? GROUP BY rpc, bucket", (cutoff,)):
+            w.setdefault(r[0], [0] * len(LAT_BUCKETS))[r[1]] = r[2]
+        wins[name] = w
+    return wins
+
+
 def build_summary():
     db = sqlite3.connect(DB_PATH, timeout=30)
     db.row_factory = sqlite3.Row
@@ -831,12 +899,35 @@ def build_summary():
         })
     out["hourly"] = series
 
+    # RHP4 transport mix: RPC successes per transport, daily grain, full
+    # history (up to the 1-year hourly-aggregate retention window)
+    daily = {}
+    for r in db.execute(
+            "SELECT substr(hour, 1, 10) AS day, logger, SUM(count) AS c "
+            "FROM xport_hour GROUP BY day, logger ORDER BY day"):
+        d = daily.setdefault(r["day"], {"quic": 0, "siamux": 0, "other": 0})
+        if r["logger"].endswith(".quic"):
+            d["quic"] += r["c"]
+        elif r["logger"].endswith(".siamux"):
+            d["siamux"] += r["c"]
+        else:
+            d["other"] += r["c"]
+    xser = []
+    for day in sorted(daily):
+        d = daily[day]
+        tot = d["quic"] + d["siamux"] + d["other"]
+        xser.append({"day": day, "quic": d["quic"], "siamux": d["siamux"],
+                     "other": d["other"],
+                     "quic_pct": round(100.0 * d["quic"] / tot, 1) if tot else 0})
+    out["xport"] = {"daily": xser}
+
     # latency histograms per rpc
     lat = {}
     for r in db.execute("SELECT rpc, bucket, count FROM lat"):
         lat.setdefault(r["rpc"], [0] * len(LAT_BUCKETS))[r["bucket"]] = r["count"]
     out["lat"] = {k: v for k, v in lat.items()}
     out["lat_buckets"] = ["<50ms", "<100ms", "<250ms", "<500ms", "<1s", "<2s", "<5s", "<10s", "10s+"]
+    out["lat_win"] = build_lat_windows(db)
 
     # non-RPC events
     out["events"] = [
@@ -865,6 +956,14 @@ def build_summary():
     except Exception:
         out["api"] = None
     vh_cut = utc_hour_str(48)
+    # Only report data stores that still exist. hostd REUSES volume ids once a
+    # volume is deleted, so match on (id, path) pairs from the live snapshot —
+    # filtering on id alone would let a deleted volume's rows ride in under the
+    # new volume that inherited its id. If the API snapshot is unavailable
+    # (poller down), fall back to showing everything rather than nothing.
+    live_vp = None
+    if out["api"] and isinstance(out["api"].get("volumes"), list):
+        live_vp = {(v.get("id"), v.get("path")) for v in out["api"]["volumes"]}
     out["vol_hourly"] = [
         {"hour": r["hour"], "volume_id": r["volume_id"], "path": r["path"],
          "reads": r["reads"], "writes": r["writes"],
@@ -873,7 +972,8 @@ def build_summary():
         for r in db.execute(
             "SELECT hour, volume_id, path, reads, writes, failed_reads, "
             "failed_writes, used_sectors, total_sectors FROM vol_hour "
-            "WHERE hour >= ? ORDER BY hour, volume_id", (vh_cut,))]
+            "WHERE hour >= ? ORDER BY hour, volume_id", (vh_cut,))
+        if live_vp is None or (r["volume_id"], r["path"]) in live_vp]
     out["state_history"] = [
         {"hour": r["hour"], "wallet_sc": round(_sc(r["wallet"]), 2),
          "immature_sc": round(_sc(r["immature"]), 2),
