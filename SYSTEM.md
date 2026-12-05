@@ -111,7 +111,7 @@ dropped by `max(0, cur-prev)`, and the reset is logged.
 | Route | Method | Purpose |
 |---|---|---|
 | `/` | GET | dashboard (`page.html`, `Cache-Control: no-store`) |
-| `/api/summary` | GET | everything the UI needs, built from SQL group-bys — including `lat_win`: per-RPC latency histograms for each window (5m/1h/6h/24h/48h), summed from `lat_min`. Windows ride in the payload rather than a query param so the hub's 5s-cached proxy serves them unchanged |
+| `/api/summary` | GET | everything the UI needs, built from SQL group-bys — including `lat_win`: per-RPC latency histograms for each window (5m/1h/6h/24h/48h), summed from `lat_min`, and `peer_win`: top peers per window from `peer_min`. Windows ride in the payload rather than a query param so the hub's 5s-cached proxy serves them unchanged |
 | `/api/alerts/dismiss` | POST | `["<hex id>", ...]` → forwarded to hostd; wakes the poller for an instant refresh |
 | `/api/notable/dismiss` | POST | `{"ids":[..]}` or `{"all":true}` → deletes display-ring rows only |
 | `/healthz` | GET | liveness |
@@ -127,14 +127,15 @@ dropped by `max(0, cur-prev)`, and the reset is logged.
 | `peers` | peer IP | all-time reads/writes/other, first/last seen |
 | `lat` | rpc × bucket | all-time latency histogram (<50ms … 10s+) |
 | `lat_min` | minute × rpc × bucket | windowed latency histograms (5m/1h/6h/24h/48h); trimmed after ~49 h |
+| `peer_min` | minute × peer | windowed top-peers (reads/writes/other per window); trimmed after ~49 h |
 | `notable` | row (ring, last 600) | recent errors/warnings/events feed — **display only** |
 | `vol_hour` | hour × volume | per-volume sector read/write deltas + last fill snapshot |
 | `state_hour` | hour | wallet / earned-revenue history (last sample of each hour) |
 
 **Retention** — hourly aggregates (`events`, `rpc`) trimmed after 1 year;
-`lat_min` after ~49 hours (it only backs the 48h window); all-time tables
-(`rpc_tot`, `peers`, `lat`) never trimmed; `notable` is a 600-row ring.
-`state_hour`/`vol_hour` grow slowly (~rows = 24 × node-days).
+`lat_min` and `peer_min` after ~49 hours (they only back the 48h windows);
+all-time tables (`rpc_tot`, `peers`, `lat`) never trimmed; `notable` is a
+600-row ring. `state_hour`/`vol_hour` grow slowly (~rows = 24 × node-days).
 
 **Invariants** — `notable` is derivable from the log: if it is ever wiped
 (`tools/rebuild-notable.py` re-scans and rebuilds it). Aggregate tables are
@@ -150,10 +151,13 @@ SVG). All rendering happens client-side from `/api/summary`:
   **offline** so stale data is obvious.
 - All fetches go through `window.BASE` — unset on the standalone agent,
   `/n/<id>` when served by the hub. The same file powers both.
-- The latency panel has a window selector (5 min / 1 hour / 6 hours /
-  24 hours / 48 hours / all time). The choice lives in `window.__latw` and
-  survives auto-refresh ticks; clicking re-renders instantly from the last
-  fetched snapshot (`window.__last`) instead of waiting for the next tick.
+- The latency panel and the top-peers panel each have a window selector
+  (5 min / 1 hour / 6 hours / 24 hours / 48 hours / all time). The choices
+  live in `window.__latw` / `window.__peerw` and survive auto-refresh
+  ticks; clicking re-renders instantly from the last fetched snapshot
+  (`window.__last`) instead of waiting for the next tick. The peers
+  "last seen" column is blank in window mode (the window defines recency);
+  sorting works in every window.
 - Dismiss controls (alerts + recent events) are prominent by design
   (red, bordered) and re-bind after every refresh cycle.
 - Sortable tables: click header to toggle ▾/▴; IP columns compare as
@@ -195,7 +199,7 @@ counters continue from the DB, the hub re-caches within one interval.
 | Roll the log (any style) | Nothing to do. Ledger-test it on a synthetic log with `tools/rot-test.sh`. |
 | hostd restarts | Volume counters reset — handled (see 2.3). hostd re-raises recurring alerts (e.g. version check) after dismissal — that's the daemon. |
 | Agent crash/reboot | systemd restarts it; resume from checkpoint; totals preserved. |
-| Import history into the latency windows | `backfill_lat.py` (agent stopped; env: `SIASTATS_LOG`, `SIASTATS_DB`, optional `LAT_BACKFILL_MINUTES`). Idempotent REPLACE upserts; stops exactly at the agent's checkpoint; scans v2.13 compressed backups via gzip stream; skips files whose mtime predates the window. |
+| Import history into the latency + peer windows | `backfill_lat.py` (agent stopped; env: `SIASTATS_LOG`, `SIASTATS_DB`, optional `LAT_BACKFILL_MINUTES`). Fills both `lat_min` and `peer_min` — idempotent REPLACE upserts; stops exactly at the agent's checkpoint; scans v2.13 compressed backups via gzip stream; skips files whose mtime predates the window; prints a lat/peer parity check. |
 | Import history into the transport-mix chart | `backfill_xport.py` — same pattern, from uncompressed rotated logs. |
 | Verify ingestion accuracy | `head -c $CKPT_OFFSET hostd.log \| wc -l` must equal the reported `lines_total` at that offset. |
 | Verify a UI deploy | DOM assertions in a real browser (chart `<rect>` counts, tab presence, computed styles) — not screenshots, which viewport-crop long pages. |

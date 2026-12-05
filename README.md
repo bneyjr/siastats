@@ -24,7 +24,9 @@ root@yourhost:~# python3 siastats.py   # one thread tails the log, one serves HT
 - **RHP4 transport mix** — daily RPC successes per transport (QUIC/WebTransport
   vs siamux) on a log-scale line chart
 - **Top peers** — sortable table of renter IPs (octet-correct IP sort),
-  reads/writes/other per peer, first/last seen
+  reads/writes/other per peer, first/last seen — with the same selectable
+  time windows as the latency panel (5 min / 1 hour / 6 hours / 24 hours /
+  48 hours / all time)
 - **Per data-store traffic** — per-volume hourly read/write sector charts from
   hostd's own counters, with counter-reset handling across hostd restarts
 - **hostd state** — wallet balance, immature coins, earned vs potential revenue
@@ -57,9 +59,11 @@ checkpoint stops and kill/restart, asserting exact line counts at each step.
 
 ## One-time history import
 
-`backfill_lat.py` folds past logs into the windowed latency histograms —
-including v2.13's compressed `hostd-<timestamp>.log.gz` backups (streamed,
-never decompressed to disk). Safe to re-run any time: counts are written with
+`backfill_lat.py` folds past logs into the windowed latency histograms and
+windowed top-peers — including v2.13's compressed
+`hostd-<timestamp>.log.gz` backups (streamed, never decompressed to disk).
+Peerless lines (quic/WebTransport) are counted as `?`, matching the agent.
+Safe to re-run any time: counts are written with
 REPLACE upserts, scanning stops exactly at the agent's checkpoint, and files
 whose mtime predates the window are skipped. Run it while the agent is
 stopped; the agent resumes at the same checkpoint, so no line is counted
@@ -137,7 +141,8 @@ Raw log lines are never stored — everything is folded into per-hour buckets
 and all-time totals at parse time. A multi-GB log becomes a few MB of SQLite:
 
 - Hourly aggregates: kept 1 year, then trimmed
-- Minute-grain latency (`lat_min`, backs the 5m/1h windows): kept ~49 hours
+- Minute-grain latency and peer activity (`lat_min`, `peer_min` — back the
+  5m/1h windows): kept ~49 hours
 - All-time totals, per-peer totals, all-time latency histograms: never trimmed
 - Recent-events ring: last 600 events, dismissable
 
@@ -157,7 +162,8 @@ and all-time totals at parse time. A multi-GB log becomes a few MB of SQLite:
 - `hub.py` — consolidated multi-node front end
 - `hub-nodes.json` — hub node list
 - `backfill_lat.py` — one-time history import for the windowed latency
-  histograms (reads compressed v2.13 rotation backups; idempotent)
+  histograms **and** windowed top-peers (reads compressed v2.13 rotation
+  backups; idempotent)
 - `backfill_xport.py` — one-time history import for the transport-mix chart
 - `SYSTEM.md` — full system documentation: architecture, data model, internals, ops runbook
 - `assets/` — favicon source + design notes

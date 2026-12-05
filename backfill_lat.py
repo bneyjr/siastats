@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""One-off backfill for lat_min (windowed latency histograms) from log history.
+"""One-off backfill for lat_min + peer_min (windowed latency histograms and
+windowed top-peers) from log history.
 
 Scans rotated log files INCLUDING .gz backups (gzip stream), plus the live
 checkpoint file up to the tailer's persisted ckpt_offset (line-aligned), so
@@ -25,7 +26,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from siastats import LAT_BUCKETS, SCHEMA, utc_minute_str
+from siastats import LAT_BUCKETS, READ_RPCS, WRITE_RPCS, SCHEMA, utc_minute_str
 
 LOG_PATH = os.environ.get("SIASTATS_LOG", "")
 DB_PATH = os.environ.get("SIASTATS_DB", "stats.db")
@@ -73,6 +74,7 @@ for c in candidates:
 print("files:", candidates, "| checkpoint file:", ckpt_file)
 
 counts = {}          # (minute, rpc, bucket) -> count
+pcounts = {}         # (minute, peer) -> [reads, writes, other]
 scanned_lines = 0
 t0 = time.time()
 
@@ -124,6 +126,33 @@ def tally(ln):
             el = 0.0
     key = (minute, rpc, bucket_of(el))
     counts[key] = counts.get(key, 0) + 1
+    # peer-window tally (same classification as the agent's peer buffers).
+    # Missing peerAddress -> "?" — parity with the agent's slow path, which
+    # also handles quic/WebTransport lines that log no peer address.
+    pa = ln.find(b'"peerAddress":"')
+    if pa >= 0:
+        pa += 15  # len(b'"peerAddress":"') == 15
+        pe = ln.find(b'"', pa)
+        if pe > pa:
+            peer = ln[pa:pe].decode("utf-8", "replace")
+            if peer.startswith("["):
+                peer = peer[1:peer.find("]")] if "]" in peer else peer
+            elif ":" in peer:
+                peer = peer.rsplit(":", 1)[0]
+        else:
+            peer = "?"
+    else:
+        peer = "?"
+    pk = (minute, peer)
+    pv = pcounts.get(pk)
+    if pv is None:
+        pcounts[pk] = pv = [0, 0, 0]
+    if rpc in READ_RPCS:
+        pv[0] += 1
+    elif rpc in WRITE_RPCS:
+        pv[1] += 1
+    else:
+        pv[2] += 1
 
 
 def scan(path, limit=None):
@@ -198,6 +227,11 @@ cur.executemany(
     "INSERT INTO lat_min(minute,rpc,bucket,count) VALUES(?,?,?,?) "
     "ON CONFLICT(minute,rpc,bucket) DO UPDATE SET count=excluded.count",
     [(k[0], k[1], k[2], v) for k, v in counts.items()])
+cur.executemany(
+    "INSERT INTO peer_min(minute,peer,reads,writes,other) VALUES(?,?,?,?,?) "
+    "ON CONFLICT(minute,peer) DO UPDATE SET reads=excluded.reads, "
+    "writes=excluded.writes, other=excluded.other",
+    [(k[0], k[1], v[0], v[1], v[2]) for k, v in pcounts.items()])
 cur.execute("COMMIT")
 
 tot = db.execute("SELECT SUM(count) FROM lat_min").fetchone()[0]
@@ -205,7 +239,11 @@ mins = db.execute("SELECT COUNT(DISTINCT minute) FROM lat_min").fetchone()[0]
 first = db.execute("SELECT MIN(minute) FROM lat_min").fetchone()[0]
 last = db.execute("SELECT MAX(minute) FROM lat_min").fetchone()[0]
 rpcs = [r[0] for r in db.execute("SELECT DISTINCT rpc FROM lat_min")]
-print("backfill complete: %d lines scanned, %d rows, %d counted RPCs" %
+ptot = db.execute("SELECT SUM(reads+writes+other) FROM peer_min").fetchone()[0]
+ppeers = db.execute("SELECT COUNT(DISTINCT peer) FROM peer_min").fetchone()[0]
+print("backfill complete: %d lines scanned, %d lat rows, %d counted RPCs" %
       (scanned_lines, len(counts), tot))
 print("lat_min: %d distinct minutes [%s .. %s], rpcs=%s" % (mins, first, last, sorted(rpcs)))
+print("peer_min: %d peers, %d counted RPCs (lat/peer parity: %s)" %
+      (ppeers, ptot, "OK" if ptot == tot else "MISMATCH: %s vs %s" % (ptot, tot)))
 db.close()

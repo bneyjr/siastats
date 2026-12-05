@@ -62,7 +62,7 @@ tr:hover td{background:#1c2129}
 <div class="panel"><h2>Latency distribution</h2><div id="lat"></div></div>
 <div class="panel"><h2>Recent errors, warnings &amp; events <span id="clear-notable" class="dismissall" style="float:right;margin-left:0">clear all</span></h2><table class="notable" id="notable"><thead><tr><th>time</th><th>lvl</th><th>event</th><th></th></tr></thead><tbody></tbody></table></div>
 </div>
-<div class="panel"><h2>Top peers</h2><table id="peers"><thead><tr><th class="sortable" data-key="peer">peer</th><th class="sortable num" data-key="reads">reads</th><th class="sortable num" data-key="writes">writes</th><th class="sortable num" data-key="other">other</th><th class="sortable num" data-key="total">total</th><th class="sortable" data-key="last">last seen</th></tr></thead><tbody></tbody></table></div>
+<div class="panel"><h2>Top peers</h2><div id="peer-wins" style="margin-bottom:8px"></div><table id="peers"><thead><tr><th class="sortable" data-key="peer">peer</th><th class="sortable num" data-key="reads">reads</th><th class="sortable num" data-key="writes">writes</th><th class="sortable num" data-key="other">other</th><th class="sortable num" data-key="total">total</th><th class="sortable" data-key="last">last seen</th></tr></thead><tbody></tbody></table></div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
 <div class="panel"><h2>RPC types (all time)</h2><table id="rpc"><thead><tr><th>rpc</th><th class="num">count</th><th class="num">avg</th><th class="num">max</th><th></th></tr></thead><tbody></tbody></table></div>
 <div class="panel"><h2>Other log events (all time) <span id="clear-events" class="dismissall" style="float:right;margin-right:4px">clear all</span></h2><table id="events"><thead><tr><th>level</th><th>event</th><th class="num">count</th><th>last seen</th><th></th></tr></thead><tbody></tbody></table></div>
@@ -256,8 +256,12 @@ function render(d){
     $('notable').querySelector('tbody').innerHTML='<tr><td colspan="4" style="color:var(--dim);font-size:12px;padding:8px">no recent events — cleared or quiet node</td></tr>';
    }catch(e){alert('clear failed: '+e.message);}
   };
- // peers (click headers to sort)
- window.__peers=(d.peers||[]).slice();
+ // peers (click headers to sort; time-window tabs mirror the latency panel)
+ if(!window.__peerw)window.__peerw='all';
+ const PWDEFS=[['5m','5 min'],['1h','1 hour'],['6h','6 hours'],['24h','24 hours'],['48h','48 hours'],['all','all time']];
+ $('peer-wins').innerHTML=PWDEFS.map(([k,t])=>`<span class="winbtn${window.__peerw===k?' active':''}" data-pw="${k}" title="top peers, last ${t}">${t}</span>`).join('');
+ document.querySelectorAll('#peer-wins .winbtn').forEach(b=>b.onclick=()=>{window.__peerw=b.dataset.pw;render(window.__last);});
+ window.__peers=(window.__peerw==='all'?d.peers:((d.peer_win||{})[window.__peerw]||[])).slice();
  if(!window.__peerSort)window.__peerSort={key:'total',dir:-1};
  renderPeers();
  // rpc table
@@ -308,9 +312,10 @@ function renderPeers(){
    if(ka)return -ps.dir;if(kb)return ps.dir;}
   return cmp(pval(a,ps.key),pval(b,ps.key),ps.dir)});
  const mx=Math.max(1,...PP.map(p=>p.reads+p.writes+p.other));
+ const pAll=window.__peerw==='all';
  $('peers').querySelector('tbody').innerHTML=PP.map(p=>{
   const t=p.reads+p.writes+p.other,w=Math.min(100,100*t/mx);
-  return `<tr><td>${esc(p.peer)}</td><td class="num">${fmt(p.reads)}</td><td class="num">${fmt(p.writes)}</td><td class="num">${fmt(p.other)}</td><td class="num">${fmt(t)}<div class="bar" style="width:${w}%;display:block"></div></td><td>${esc(p.last_seen)}</td></tr>`}).join('');
+  return `<tr><td>${esc(p.peer)}</td><td class="num">${fmt(p.reads)}</td><td class="num">${fmt(p.writes)}</td><td class="num">${fmt(p.other)}</td><td class="num">${fmt(t)}<div class="bar" style="width:${w}%;display:block"></div></td><td>${pAll?esc(p.last_seen):''}</td></tr>`}).join('');
  document.querySelectorAll('#peers th.sortable').forEach(th=>{
   if(th.__base===undefined)th.__base=th.textContent;
   th.textContent=th.__base;

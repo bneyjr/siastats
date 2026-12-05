@@ -24,10 +24,11 @@ def iso(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def succ(ts, rpc, el, pad=""):
+def succ(ts, rpc, el, pad="", peer="1.2.3.4:1"):
+    pa = '"peerAddress":"%s",' % peer if peer else ""
     return ('{"level":"info","ts":"%s","logger":"rhp4.siamux","caller":"c",'
-            '"msg":"RPC success","peerAddress":"1.2.3.4:1","rpc":"%s",'
-            '"elapsed":%s%s}' % (ts, rpc, el, pad))
+            '"msg":"RPC success",%s"rpc":"%s",'
+            '"elapsed":%s%s}' % (ts, pa, rpc, el, pad))
 
 
 # old file: mix of in-window (now-30m) and out-of-window (now-90m) lines,
@@ -55,6 +56,7 @@ gz_lines = [
     succ(iso(now - timedelta(minutes=40)), "ReadSector", 0.01),   # in window, b0 @m40
     succ(iso(now - timedelta(minutes=40)), "WriteSector", 0.6),   # in window, b4 @m40
     succ(iso(now - timedelta(minutes=80)), "ReadSector", 0.01),    # out of window
+    succ(iso(now - timedelta(minutes=40)), "ReplAccounts", 0.03, peer=None),  # '?' parity, b0 @m40
 ]
 with gzip.open(ROTGZ, "wb") as f:
     f.write(("".join(ln + "\n" for ln in gz_lines)).encode())
@@ -93,6 +95,14 @@ expected = {
     (m10, "ReadSector", 2): 6,   # only first 6 of 10 live lines (ckpt stop)
     ((now - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M"), "ReadSector", 0): 1,   # from gz
     ((now - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M"), "WriteSector", 4): 1,  # from gz
+    ((now - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M"), "ReplAccounts", 0): 1,  # '?' line, from gz
+}
+m40 = (now - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M")
+exp_peers = {
+    (m30, "1.2.3.4"): [3, 2, 0],   # 3 reads + WriteSector + AppendSectors (both writes)
+    (m10, "1.2.3.4"): [6, 0, 0],
+    (m40, "1.2.3.4"): [1, 1, 0],
+    (m40, "?"): [0, 0, 1],   # peerless line counted as '?' (agent slow-path parity)
 }
 db = sqlite3.connect(DB)
 got = {(r[0], r[1], r[2]): r[3] for r in db.execute(
@@ -100,6 +110,14 @@ got = {(r[0], r[1], r[2]): r[3] for r in db.execute(
 print("expected:", expected)
 print("got:     ", got)
 assert got == expected, "MISMATCH"
+# peer_min: same window filter + ckpt stop, '?' parity for peerless lines
+pgot = {(r[0], r[1]): [r[2], r[3], r[4]] for r in db.execute(
+    "SELECT minute, peer, reads, writes, other FROM peer_min")}
+assert pgot == exp_peers, "PEER MISMATCH: %s" % pgot
+ltot = sum(got.values())
+ptot = sum(r + w + o for r, w, o in pgot.values())
+assert ltot == ptot, "lat/peer parity: %s vs %s" % (ltot, ptot)
+print("peer_min OK:", pgot, "| lat/peer parity:", ptot)
 # no out-of-window rows
 assert all(k[0] >= (now - timedelta(minutes=60)).strftime("%Y-%m-%dT%H:%M") for k in got)
 print("checkpoint stop + window filter + chunk-straddle OK")

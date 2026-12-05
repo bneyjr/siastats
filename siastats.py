@@ -117,6 +117,9 @@ CREATE TABLE IF NOT EXISTS lat(
 CREATE TABLE IF NOT EXISTS lat_min(
     minute TEXT, rpc TEXT, bucket INTEGER, count INTEGER,
     PRIMARY KEY(minute, rpc, bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS peer_min(
+    minute TEXT, peer TEXT, reads INTEGER, writes INTEGER, other INTEGER,
+    PRIMARY KEY(minute, peer)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS xport_hour(
     hour TEXT, logger TEXT, count INTEGER,
     PRIMARY KEY(hour, logger)) WITHOUT ROWID;
@@ -154,6 +157,7 @@ class Tailer(threading.Thread):
         self.peerbuf = {}  # peer -> [reads, writes, other, first_seen, last_seen]
         self.latbuf = {}   # (rpc,bucket) -> count
         self.latmin = {}   # (minute,rpc,bucket) -> count  (windowed latency)
+        self.peermin = {}  # (minute,peer) -> [reads, writes, other]  (windowed peers)
         self.xportbuf = {} # (hour,logger) -> count  (RHP4 transport mix)
         self.notable_q = []
         self.meta = {}     # pending meta upserts
@@ -285,6 +289,18 @@ class Tailer(threading.Thread):
         else:
             p[2] += 1
         p[4] = ts
+        mk = (ts or "")[:16]
+        if mk:
+            pk = (mk, peer)
+            pm = self.peermin.get(pk)
+            if pm is None:
+                self.peermin[pk] = pm = [0, 0, 0]
+            if rpc in READ_RPCS:
+                pm[0] += 1
+            elif rpc in WRITE_RPCS:
+                pm[1] += 1
+            else:
+                pm[2] += 1
 
     def bump_event(self, ts, lvl, lg, msg):
         k = (_hour(ts), lvl, lg, msg)
@@ -391,6 +407,14 @@ class Tailer(threading.Thread):
                 "ON CONFLICT(minute,rpc,bucket) DO UPDATE SET count=count+excluded.count",
                 [(k[0], k[1], k[2], v) for k, v in self.latmin.items()])
             self.latmin.clear()
+        if self.peermin:
+            cur.executemany(
+                "INSERT INTO peer_min(minute,peer,reads,writes,other) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(minute,peer) DO UPDATE SET "
+                "reads=reads+excluded.reads, writes=writes+excluded.writes, "
+                "other=other+excluded.other",
+                [(k[0], k[1], v[0], v[1], v[2]) for k, v in self.peermin.items()])
+            self.peermin.clear()
         if self.xportbuf:
             cur.executemany(
                 "INSERT INTO xport_hour(hour,logger,count) VALUES(?,?,?) "
@@ -433,8 +457,10 @@ class Tailer(threading.Thread):
                 cur.execute("DELETE FROM events WHERE hour < ?", (cutoff,))
                 cur.execute("DELETE FROM rpc WHERE hour < ?", (cutoff,))
                 cur.execute("DELETE FROM xport_hour WHERE hour < ?", (cutoff,))
-                # minute-grain latency only backs the 48h window; keep a 49h pad
+                # minute-grain latency/peer data only backs the 48h windows; keep a 49h pad
                 cur.execute("DELETE FROM lat_min WHERE minute < ?",
+                            (utc_minute_str(49 * 60),))
+                cur.execute("DELETE FROM peer_min WHERE minute < ?",
                             (utc_minute_str(49 * 60),))
             except Exception:
                 pass
@@ -835,6 +861,21 @@ def build_lat_windows(db):
     return wins
 
 
+def build_peer_windows(db, limit=50):
+    """Top peers (reads/writes/other) for each named window, from peer_min."""
+    wins = {}
+    for name, minutes in LAT_WINDOWS.items():
+        cutoff = utc_minute_str(minutes)
+        rows = db.execute(
+            "SELECT peer, SUM(reads), SUM(writes), SUM(other) FROM peer_min "
+            "WHERE minute >= ? GROUP BY peer "
+            "ORDER BY (SUM(reads)+SUM(writes)+SUM(other)) DESC LIMIT ?",
+            (cutoff, limit)).fetchall()
+        wins[name] = [{"peer": r[0], "reads": r[1], "writes": r[2],
+                      "other": r[3]} for r in rows]
+    return wins
+
+
 def build_summary():
     db = sqlite3.connect(DB_PATH, timeout=30)
     db.row_factory = sqlite3.Row
@@ -872,6 +913,7 @@ def build_summary():
         dict(r) for r in db.execute(
             "SELECT peer, reads, writes, other, first_seen, last_seen FROM peers "
             "ORDER BY (reads + writes + other) DESC LIMIT 50")]
+    out["peer_win"] = build_peer_windows(db)
 
     # hourly series (48h)
     cutoff = utc_hour_str(48)
