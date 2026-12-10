@@ -98,7 +98,7 @@ def hub_js():
    const curState=()=>{try{return JSON.parse(localStorage.getItem('siacur')||'{}')}catch(e){return{}}};
    const curOf=k=>!!scU&&curState()[k]==='usd';
    const usdF=v=>{const u=(v||0)*scU;const dp=u>=100?0:u>=1?2:4;return '$'+u.toLocaleString('en-US',{minimumFractionDigits:dp,maximumFractionDigits:dp})};
-   const curChip=k=>scU?`<span class="curbtn${curOf(k)?' on':''}" onclick="event.stopPropagation();window.__curFlip&&window.__curFlip('${k}')" title="click to show ${curOf(k)?'SC':'USD'}">${curOf(k)?'USD':'SC'}</span>`:'';
+   const curChip=k=>scU?`<span class="curbtn${curOf(k)?' on':''}" onclick="event.stopPropagation();window.__curFlip&&window.__curFlip('${k}')" title="click to show ${curOf(k)?'SC':'USD'}">${curOf(k)?'USD ⇄':'SC ⇄ USD'}</span>`:'';
    const chip=n.ok?(s.backlog_active?`<span class="chip catch">catching up ${Math.min(100,Math.round(100*(s.backlog_done||0)/Math.max(1,s.backlog_total||1)))}%%</span>`:'<span class="chip live">LIVE</span>'):'<span class="chip err">DOWN</span>';
    const sync=a.height?`<span class="chip ${a.synced?'live':'catch'}">${a.synced?'SYNCED':'index lag'}</span>`:'';
    const errs=(d.levels_24h&&d.levels_24h.error)||0;
