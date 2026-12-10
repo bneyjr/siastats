@@ -35,6 +35,21 @@ PORT = int(os.environ.get("SIASTATS_PORT", "8787"))
 API_URL = os.environ.get("SIASTATS_API_URL", "http://localhost:9980/api")
 API_PASS = os.environ.get("SIASTATS_API_PASS", "")
 API_INTERVAL = float(os.environ.get("SIASTATS_API_INTERVAL", "30"))
+RATE_INTERVAL = float(os.environ.get("SIASTATS_RATE_INTERVAL", "900"))
+# SC->USD exchange rate sources, tried in order (stdlib urllib, 8s timeout).
+# All three verified reachable from the Sia hosts 2026-12-10 and within
+# ~0.3% of each other; Binance is geo-blocked, siascan has no public rate API.
+SC_USD_SOURCES = (
+    ("coingecko",
+     "https://api.coingecko.com/api/v3/simple/price?ids=siacoin&vs_currencies=usd",
+     lambda d: float(d["siacoin"]["usd"])),
+    ("coinpaprika",
+     "https://api.coinpaprika.com/v1/tickers/sc-siacoin",
+     lambda d: float(d["quotes"]["USD"]["price"])),
+    ("mexc",
+     "https://api.mexc.com/api/v3/ticker/price?symbol=SCUSDT",
+     lambda d: float(d["price"])),
+)
 COMMIT_INTERVAL = 5.0
 POLL_INTERVAL = 1.0
 NOTABLE_MAX = 600
@@ -672,6 +687,58 @@ class ApiPoller(threading.Thread):
         self.prev_vol = {}      # volume_id -> [reads, writes, fr, fw]
         self._last_err_log = 0.0
         self._wake = threading.Event()
+        self._rate_next = 0.0   # earliest time.time() a rate re-fetch may run
+        self._rate = None       # last known SC->USD rate (None = never fetched)
+        self._rate_ts = ""
+        self._rate_src = ""
+        self._load_rate()
+
+    def _load_rate(self):
+        """Load the last-known SC/USD rate from the meta table so USD display
+        works immediately after an agent restart, before the first fetch."""
+        try:
+            db = sqlite3.connect(DB_PATH, timeout=30)
+            row = db.execute(
+                "SELECT value FROM meta WHERE key='sc_usd_rate'").fetchone()
+            db.close()
+            if row:
+                rec = json.loads(row[0])
+                rate = float(rec.get("rate") or 0)
+                if rate > 0:
+                    self._rate = rate
+                    self._rate_ts = rec.get("ts", "")
+                    self._rate_src = rec.get("source", "")
+        except Exception:
+            pass
+
+    def refresh_rate(self):
+        """Fetch the SC/USD rate, at most once per RATE_INTERVAL seconds.
+        Keeps the last-known rate on failure (USD values just go stale)."""
+        now = time.time()
+        if now < self._rate_next:
+            return
+        self._rate_next = now + RATE_INTERVAL
+        for name, url, pick in SC_USD_SOURCES:
+            try:
+                with urllib.request.urlopen(url, timeout=8) as r:
+                    rate = pick(json.loads(r.read().decode()))
+                if rate and rate > 0:
+                    self._rate = rate
+                    self._rate_ts = datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ")
+                    self._rate_src = name
+                    db = sqlite3.connect(DB_PATH, timeout=30)
+                    db.execute(
+                        "INSERT INTO meta(key, value) VALUES('sc_usd_rate', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (json.dumps({"rate": rate, "ts": self._rate_ts,
+                                     "source": name}),))
+                    db.commit()
+                    db.close()
+                    return
+            except Exception:
+                continue
+        self.log("SC/USD rate fetch failed on all sources")
 
     def wake(self):
         """Kick the poller now (used after an alert dismiss for a fast refresh)."""
@@ -698,6 +765,11 @@ class ApiPoller(threading.Thread):
     def poll_once(self):
         hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
         out = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+        self.refresh_rate()
+        out["sc_usd"] = self._rate
+        out["sc_usd_ts"] = self._rate_ts
+        out["sc_usd_src"] = self._rate_src
 
         wallet = api_call("/wallet")
         metrics = api_call("/metrics")

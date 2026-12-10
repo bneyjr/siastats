@@ -100,6 +100,16 @@ Every 30 s, calls (basic auth, credential from `SIASTATS_API_PASS`):
 | `/settings` | accepting-contracts flag |
 | `/volumes` | per-volume fill/health table + **per-volume traffic** |
 
+**SC/USD exchange rate**: the poller fetches the SC/USD rate over HTTPS from
+public exchange APIs — CoinGecko, then CoinPaprika, then MEXC as fallbacks
+(8 s timeout each; all three land within ~0.3% of each other). The fetch is
+throttled to once per `SIASTATS_RATE_INTERVAL` (default 900 s) and the last
+result is persisted to the `meta` table (`sc_usd_rate`: rate/ts/source JSON),
+so a restart restores USD display instantly and a transient API outage just
+leaves the rate stale. The snapshot (`api.sc_usd` / `api.sc_usd_ts` /
+`api.sc_usd_src`) flows to the page like any other poller field; the UI hides
+the toggle chips entirely when no rate has ever been fetched.
+
 **Per-volume traffic**: hostd exposes *cumulative* `successfulReads/Writes`
 counters. The poller stores the *delta* between samples into per-hour rows.
 **Counter reset**: a hostd restart zeroes the counters; if `cur < prev`, the

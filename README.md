@@ -32,6 +32,13 @@ root@yourhost:~# python3 siastats.py   # one thread tails the log, one serves HT
 - **hostd state** — wallet balance, immature coins, earned vs potential revenue
   (RPC / storage / ingress / egress), active ephemeral accounts, block height,
   index sync, syncer peers, volume fill levels
+- **SC ⇄ USD toggle** — every Sia-coin card (wallet, immature, earned and
+  potential revenue, account credits) and the hub fleet cards carry a small
+  SC/USD chip: click it to switch that card between siacoin and US dollars.
+  The SC/USD rate is fetched from public exchange APIs (CoinGecko, then
+  CoinPaprika, then MEXC as fallbacks) at most once per rate interval and the
+  last-known rate is persisted, so USD keeps working across agent restarts
+  and brief API outages
 - **Announcements & recent events** — hostd alerts and log errors/warnings with
   dismiss buttons (`clear all` included), so new events stand out on a clean slate
 - **Multi-node hub** — one consolidated dashboard with a tab per node plus a
@@ -133,6 +140,7 @@ restart.
 | `SIASTATS_PORT` | no | `8787` | Dashboard port |
 | `SIASTATS_API_URL` | no | `http://localhost:9980/api` | hostd API base URL |
 | `SIASTATS_API_INTERVAL` | no | `30` | API poll interval (seconds) |
+| `SIASTATS_RATE_INTERVAL` | no | `900` | SC/USD exchange-rate refresh interval (seconds) |
 | `SIASTATS_HUB_PORT` | no | `8790` | Hub port (hub.py) |
 
 ## Retention

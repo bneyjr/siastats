@@ -39,6 +39,9 @@ tr:hover td{background:#1c2129}
 .winbtn{display:inline-block;padding:3px 10px;margin:0 6px 8px 0;border:1px solid var(--border);border-radius:6px;cursor:pointer;font-size:11px;color:var(--dim);user-select:none}
 .winbtn:hover{color:var(--fg)}
 .winbtn.active{background:#0f2e18;color:var(--acc);border-color:var(--acc);font-weight:700}
+.curbtn{display:inline-block;padding:1px 7px;border:1px solid var(--border);border-radius:6px;font-size:11px;color:var(--dim);cursor:pointer;user-select:none;vertical-align:middle;margin-left:6px}
+.curbtn:hover{color:var(--fg);border-color:var(--acc)}
+.curbtn.on{color:var(--acc);border-color:var(--acc);background:rgba(88,166,255,.08);font-weight:700}
 .alrow{font-size:12px;padding:2px 0}
 .progress{height:10px;background:#21262d;border-radius:5px;overflow:hidden;margin:8px 0}
 .progress>div{height:100%;background:linear-gradient(90deg,#d29922,#58a6ff)}
@@ -153,12 +156,18 @@ function render(d){
  const a=d.api;
  if(a){
   const sc=n=>Number(n||0).toLocaleString('en-US',{maximumFractionDigits:0});
+  const scU=a.sc_usd||0;
+  const curState=()=>{try{return JSON.parse(localStorage.getItem('siacur')||'{}')}catch(e){return{}}};
+  const curOf=k=>!!scU&&curState()[k]==='usd';
+  const usd=v=>{const u=(v||0)*scU;const dp=u>=100?0:u>=1?2:4;return '$'+u.toLocaleString('en-US',{minimumFractionDigits:dp,maximumFractionDigits:dp})};
+  const curChip=k=>scU?`<span class="curbtn${curOf(k)?' on':''}" data-cur="${k}" title="SC/USD rate: $${scU.toFixed(7)} per SC (${esc(a.sc_usd_src||'')} ${esc((a.sc_usd_ts||'').slice(0,16))}Z) — click to show ${curOf(k)?'SC':'USD'}">${curOf(k)?'USD':'SC'}</span>`:'';
+  const curVal=(k,v)=>scU?(curOf(k)?usd(v):sc(v))+' '+curChip(k):sc(v)+' <small>SC</small>';
   const cards2=[
-   ['wallet',sc((a.wallet_sc||0)+(a.unconfirmed_sc||0))+' <small>SC</small><div style="font-size:10px;color:var(--dim);margin-top:2px">spendable '+sc(a.wallet_sc)+' &middot; unconfirmed +'+sc(a.unconfirmed_sc||0)+'</div>'],
-   ['immature',sc(a.immature_sc)+' <small>SC</small>'],
-   ['earned revenue',sc(a.earned.total)+' <small>SC</small>'],
-   ['potential revenue',sc(a.potential.total)+' <small>SC</small>'],
-   ['account credits',sc(a.accounts.balance_sc)+' <small>SC / '+a.accounts.active+' accts</small>'],
+   ['wallet',curVal('wallet',(a.wallet_sc||0)+(a.unconfirmed_sc||0))+'<div style="font-size:10px;color:var(--dim);margin-top:2px">'+(curOf('wallet')?usd(a.wallet_sc)+' &middot; +'+usd(a.unconfirmed_sc||0)+' <span style="white-space:nowrap">@ $'+scU.toFixed(7)+'/SC</span>':'spendable '+sc(a.wallet_sc)+' &middot; unconfirmed +'+sc(a.unconfirmed_sc||0))+'</div>'],
+   ['immature',curVal('imm',a.immature_sc)],
+   ['earned revenue',curVal('earn',a.earned.total)],
+   ['potential revenue',curVal('pot',a.potential.total)],
+   ['account credits',curVal('accts',a.accounts.balance_sc)+' <small>/ '+a.accounts.active+' accts</small>'],
    ['syncer peers',a.syncer_peers],
    ['block height',(a.height||0).toLocaleString()],
    ['accepting',a.accepting?'<span class="ok">yes</span>':'<span class="err">no</span>']];
@@ -173,6 +182,9 @@ function render(d){
     .map(c=>card(c[0],c[1])).join('');
   }else{cdiv.style.display='none';cdiv.innerHTML='';}
   $('state-cards').innerHTML=cards2.map(c=>card(c[0],c[1])).join('');
+  $('state-cards').querySelectorAll('.curbtn').forEach(el=>el.onclick=()=>{
+   const st=curState();st[el.dataset.cur]=st[el.dataset.cur]==='usd'?'sc':'usd';
+   localStorage.setItem('siacur',JSON.stringify(st));render(window.__last);});
   const achip=$('api-sync');
   achip.className='chip '+(a.synced?'live':'catch');
   achip.textContent=a.synced?'SYNCED':'index lag '+(a.height-a.index_height);

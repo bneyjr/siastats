@@ -94,6 +94,11 @@ def hub_js():
   $$('fleet').innerHTML=f.nodes.map(n=>{
    const d=n.summary||{}; const s=d.status||{}; const a=d.api||{};
    const sc=v=>Number(v||0).toLocaleString('en-US',{maximumFractionDigits:1});
+   const scU=a.sc_usd||0;
+   const curState=()=>{try{return JSON.parse(localStorage.getItem('siacur')||'{}')}catch(e){return{}}};
+   const curOf=k=>!!scU&&curState()[k]==='usd';
+   const usdF=v=>{const u=(v||0)*scU;const dp=u>=100?0:u>=1?2:4;return '$'+u.toLocaleString('en-US',{minimumFractionDigits:dp,maximumFractionDigits:dp})};
+   const curChip=k=>scU?`<span class="curbtn${curOf(k)?' on':''}" onclick="event.stopPropagation();window.__curFlip&&window.__curFlip('${k}')" title="click to show ${curOf(k)?'SC':'USD'}">${curOf(k)?'USD':'SC'}</span>`:'';
    const chip=n.ok?(s.backlog_active?`<span class="chip catch">catching up ${Math.min(100,Math.round(100*(s.backlog_done||0)/Math.max(1,s.backlog_total||1)))}%%</span>`:'<span class="chip live">LIVE</span>'):'<span class="chip err">DOWN</span>';
    const sync=a.height?`<span class="chip ${a.synced?'live':'catch'}">${a.synced?'SYNCED':'index lag'}</span>`:'';
    const errs=(d.levels_24h&&d.levels_24h.error)||0;
@@ -103,8 +108,8 @@ def hub_js():
    return `<div class="nodecard" onclick="window.__selectTab && __selectTab('${n.id}')">
     <h2 style="font-size:15px;color:var(--fg);margin-bottom:8px">${esc2(n.label)} ${chip} ${sync}</h2>
     <div class="grid">
-     <div class="card"><div class="k">wallet</div><div class="v">${sc((a.wallet_sc||0)+(a.unconfirmed_sc||0))} <small>SC</small><div style="font-size:10px;color:var(--dim)">spendable ${sc(a.wallet_sc)} &middot; unconfirmed +${sc(a.unconfirmed_sc||0)}</div></div></div>
-     <div class="card"><div class="k">earned revenue</div><div class="v">${sc(a.earned&&a.earned.total)} <small>SC</small></div></div>
+     <div class="card"><div class="k">wallet</div><div class="v">${scU?(curOf('wallet')?usdF((a.wallet_sc||0)+(a.unconfirmed_sc||0)):sc((a.wallet_sc||0)+(a.unconfirmed_sc||0)))+' '+curChip('wallet'):sc((a.wallet_sc||0)+(a.unconfirmed_sc||0))+' <small>SC</small>'}<div style="font-size:10px;color:var(--dim)">${curOf('wallet')?usdF(a.wallet_sc)+' &middot; +'+usdF(a.unconfirmed_sc||0):'spendable '+sc(a.wallet_sc)+' &middot; unconfirmed +'+sc(a.unconfirmed_sc||0)}</div></div></div>
+     <div class="card"><div class="k">earned revenue</div><div class="v">${scU?(curOf('earn')?usdF(a.earned&&a.earned.total):sc(a.earned&&a.earned.total))+' '+curChip('earn'):sc(a.earned&&a.earned.total)+' <small>SC</small>'}</div></div>
      <div class="card"><div class="k">ingest rate</div><div class="v">${esc2(s.rate_lps||'0')} <small>lines/s</small></div></div>
      <div class="card"><div class="k">errors 24h</div><div class="v" style="color:${errs?'var(--err)':'inherit'}">${errs}</div></div>
      <div class="card"><div class="k">data stores</div><div class="v">${vols.length} <small>${full} near-full</small></div></div>
@@ -114,6 +119,8 @@ def hub_js():
    </div>`;
   }).join('<div style="height:12px"></div>');
  }
+ window.__curFlip=k=>{let st={};try{st=JSON.parse(localStorage.getItem('siacur')||'{}')}catch(e){}
+  st[k]=st[k]==='usd'?'sc':'usd';localStorage.setItem('siacur',JSON.stringify(st));fleetTick();};
  window.__selectTab=selectTab;
  buildTabs();
  selectTab('%(default)s');
