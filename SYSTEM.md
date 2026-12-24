@@ -99,6 +99,22 @@ Every 30 s, calls (basic auth, credential from `SIASTATS_API_PASS`):
 | `/alerts` | announcements block (dismissable) |
 | `/settings` | accepting-contracts flag |
 | `/volumes` | per-volume fill/health table + **per-volume traffic** |
+| `/v2/contracts` (POST) | contract counts by status + **contract expiration histogram** |
+
+**Contract expiration histogram**: once per `SIASTATS_CONTRACTS_INTERVAL`
+(default 300 s), the poller fetches the full contract list
+(`{"limit": 100000}` — the API caps nothing at fleet scale; a busy node is
+~100 contracts ≈ 100 KB) and folds **active** contracts into per-day buckets
+by estimated expiration date: `now + (expirationHeight − tipHeight) × 600 s`.
+The mapping is re-anchored at the live tip on every refresh, so it
+self-corrects. Each bucket carries stored TB (`filesize`), contract count,
+and the renewal split: `renewedFrom` set ⇒ the contract is the successor of a
+previous one (the renter has renewed before — "renewal chain"); zero ⇒
+first-term. Whether a contract *will* be renewed is not knowable host-side
+until it happens, so the split reads as renewal history, not prediction. The
+payload rides in the `api_state` snapshot (`api.contracts_exp`), so the hub
+proxies it unchanged; the last payload is carried forward between refreshes
+so the snapshot never loses the histogram.
 
 **SC/USD exchange rate**: the poller fetches the SC/USD rate over HTTPS from
 public exchange APIs — CoinGecko, then CoinPaprika, then MEXC as fallbacks
@@ -170,6 +186,11 @@ SVG). All rendering happens client-side from `/api/summary`:
   sorting works in every window.
 - Dismiss controls (alerts + recent events) are prominent by design
   (red, bordered) and re-bind after every refresh cycle.
+- Contract expiration histogram: stacked TB/day bars (renewal chain green /
+  first-term blue) scaled by the max per-day **stack**, not per segment;
+  tooltips carry the full per-day split; the chip summarizes expiring-in-30d
+  TB + contract count. Renders from `api.contracts_exp` when present, else
+  a "collecting" placeholder.
 - Sortable tables: click header to toggle ▾/▴; IP columns compare as
   numeric octet tuples, not strings. Sort state survives refresh.
 
@@ -213,7 +234,7 @@ counters continue from the DB, the hub re-caches within one interval.
 | Import history into the transport-mix chart | `backfill_xport.py` — same pattern, from uncompressed rotated logs. |
 | Verify ingestion accuracy | `head -c $CKPT_OFFSET hostd.log \| wc -l` must equal the reported `lines_total` at that offset. |
 | Verify a UI deploy | DOM assertions in a real browser (chart `<rect>` counts, tab presence, computed styles) — not screenshots, which viewport-crop long pages. |
-| Run the test suite | `python3 tests/test_lat_windows.py` (window mapping, trim cutoff, tailer end-to-end, restart-resume), `tests/test_lat_backfill_boundary.py` + `tests/test_backfill_boundary.py` (checkpoint-exact stops, chunk-straddle, idempotent re-runs), `tests/test_xport_ledger.py` (transport accounting). All stdlib-only, no fixtures to build. |
+| Run the test suite | `python3 tests/test_lat_windows.py` (window mapping, trim cutoff, tailer end-to-end, restart-resume), `tests/test_lat_backfill_boundary.py` + `tests/test_backfill_boundary.py` (checkpoint-exact stops, chunk-straddle, idempotent re-runs), `tests/test_xport_ledger.py` (transport accounting), `tests/test_contracts_exp.py` (contract-expiration aggregation: bucketing, renewal split, rollups, tip guard — no network). All stdlib-only, no fixtures to build. |
 | Rebuild the events feed | `tools/rebuild-notable.py` (display ring only; aggregates unaffected). |
 
 ## 8. Security posture

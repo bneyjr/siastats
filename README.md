@@ -32,6 +32,13 @@ root@yourhost:~# python3 siastats.py   # one thread tails the log, one serves HT
 - **hostd state** — wallet balance, immature coins, earned vs potential revenue
   (RPC / storage / ingress / egress), active ephemeral accounts, block height,
   index sync, syncer peers, volume fill levels
+- **Contract expiration histogram** — stored TB expiring per day, stacked by
+  renewal status: active contracts whose `renewedFrom` link is set (the renter
+  has renewed before — a "renewal chain", green) vs first-term contracts
+  (blue). Per-day tooltips carry stored TB, contract count and the renewal
+  split; a chip rolls up expiring-in-30-days TB and contract count. Expiration
+  heights are mapped to dates via the 10-min block time anchored at the live
+  tip, so the buckets self-correct every refresh
 - **SC ⇄ USD toggle** — every Sia-coin card (wallet, immature, earned and
   potential revenue, account credits) and the hub fleet cards carry a small
   SC/USD chip: click it to switch that card between siacoin and US dollars.
@@ -140,6 +147,7 @@ restart.
 | `SIASTATS_PORT` | no | `8787` | Dashboard port |
 | `SIASTATS_API_URL` | no | `http://localhost:9980/api` | hostd API base URL |
 | `SIASTATS_API_INTERVAL` | no | `30` | API poll interval (seconds) |
+| `SIASTATS_CONTRACTS_INTERVAL` | no | `300` | Contract expiration histogram refresh interval (seconds) |
 | `SIASTATS_RATE_INTERVAL` | no | `900` | SC/USD exchange-rate refresh interval (seconds) |
 | `SIASTATS_HUB_PORT` | no | `8790` | Hub port (hub.py) |
 

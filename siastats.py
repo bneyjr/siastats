@@ -36,6 +36,10 @@ API_URL = os.environ.get("SIASTATS_API_URL", "http://localhost:9980/api")
 API_PASS = os.environ.get("SIASTATS_API_PASS", "")
 API_INTERVAL = float(os.environ.get("SIASTATS_API_INTERVAL", "30"))
 RATE_INTERVAL = float(os.environ.get("SIASTATS_RATE_INTERVAL", "900"))
+# contract expiration histogram refresh: contract churn is slow and the
+# payload is ~1KB/contract, so it gets its own (default 5 min) cadence
+CONTRACTS_INTERVAL = float(os.environ.get("SIASTATS_CONTRACTS_INTERVAL", "300"))
+BLOCK_SECONDS = 600   # Sia target block time, for height -> date estimation
 # SC->USD exchange rate sources, tried in order (stdlib urllib, 8s timeout).
 # All three verified reachable from the Sia hosts 2026-12-10 and within
 # ~0.3% of each other; Binance is geo-blocked, siascan has no public rate API.
@@ -691,6 +695,10 @@ class ApiPoller(threading.Thread):
         self._rate = None       # last known SC->USD rate (None = never fetched)
         self._rate_ts = ""
         self._rate_src = ""
+        self._contracts_next = 0.0   # earliest time a contracts-exp poll may run
+        self._contracts_exp = None   # last contracts-exp payload (carried
+        #                           between polls so the snapshot never
+        #                           loses the histogram between refreshes)
         self._load_rate()
 
     def _load_rate(self):
@@ -761,6 +769,75 @@ class ApiPoller(threading.Thread):
                 self.log("poll failed: %r" % e)
             self._wake.wait(API_INTERVAL)
             self._wake.clear()
+
+    def build_contracts_exp(self, tip_height):
+        """Per-day contract-expiration histogram from the full contract list.
+
+        Buckets ACTIVE contracts by estimated expiration DAY. Heights are
+        mapped to dates with a 10-min block approximation anchored at the
+        live tip and re-anchored on every refresh, so the estimate
+        self-corrects (observed drift stays well under a day).
+
+        Renewal status: `renewedFrom` set on an active contract means it is
+        the successor of a previous contract — the renter has renewed at
+        least once already ("renewal chain"). Zero means "first term"; a
+        future renewal is not knowable host-side until it happens.
+        """
+        if not tip_height:
+            return None
+        r = api_call("/v2/contracts", body={"limit": 100000}, timeout=30)
+        cs = r.get("contracts") or []
+        now_dt = datetime.now(timezone.utc)
+        days = {}
+        active_tb = chain_tb = 0.0
+        active_n = chain_n = 0
+        for c in cs:
+            if c.get("status") != "active":
+                continue
+            size = float(c.get("filesize") or 0)
+            height = int(c.get("expirationHeight") or 0)
+            chain = bool((c.get("renewedFrom") or "").strip("0"))
+            active_n += 1
+            active_tb += size / 1e12
+            if chain:
+                chain_n += 1
+                chain_tb += size / 1e12
+            day = (now_dt + timedelta(
+                seconds=(height - tip_height) * BLOCK_SECONDS)
+            ).strftime("%Y-%m-%d")
+            b = days.get(day)
+            if b is None:
+                b = days[day] = {"tb": 0.0, "tb_r": 0.0, "n": 0, "rn": 0}
+            b["tb"] += size / 1e12
+            b["n"] += 1
+            if chain:
+                b["rn"] += 1
+                b["tb_r"] += size / 1e12
+        out = {
+            "ts": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tip_height": tip_height,
+            "active_tb": round(active_tb, 2),
+            "active_n": active_n,
+            "chain_n": chain_n,
+            "first_n": active_n - chain_n,
+            "renew_chain_tb": round(chain_tb, 2),
+            "days": [
+                {"day": d, "tb": round(v["tb"], 3), "tb_r": round(v["tb_r"], 3),
+                 "n": v["n"], "rn": v["rn"]}
+                for d, v in sorted(days.items())
+            ],
+        }
+        # 7/30-day rollups keyed off the same day strings
+        for span, tag in ((7, "next7"), (30, "next30")):
+            cut = (now_dt + timedelta(days=span)).strftime("%Y-%m-%d")
+            tb = n = 0
+            for d, v in days.items():
+                if d < cut:
+                    tb += v["tb"]
+                    n += v["n"]
+            out[tag + "_tb"] = round(tb, 2)
+            out[tag + "_n"] = n
+        return out
 
     def poll_once(self):
         hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
@@ -860,6 +937,22 @@ class ApiPoller(threading.Thread):
             out["contracts"] = cts
         except Exception as e:
             self.log("contract counts poll failed: %s" % e)
+
+        # contract expiration histogram — one full-list fetch per
+        # CONTRACTS_INTERVAL; the last payload is carried forward between
+        # refreshes (contract churn is slow, so a stale-by-minutes view is
+        # fine and the snapshot never loses the histogram)
+        now_t = time.time()
+        if now_t >= self._contracts_next:
+            self._contracts_next = now_t + CONTRACTS_INTERVAL
+            try:
+                exp = self.build_contracts_exp(out.get("height", 0))
+                if exp is not None:
+                    self._contracts_exp = exp
+            except Exception as e:
+                self.log("contract expiration poll failed: %s" % e)
+        if self._contracts_exp is not None:
+            out["contracts_exp"] = self._contracts_exp
 
         db = sqlite3.connect(DB_PATH, timeout=30)
         cur = db.cursor()

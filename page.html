@@ -59,6 +59,7 @@ tr:hover td{background:#1c2129}
 <div class="panel"><h2>RPC traffic &mdash; last 48 hours (reads blue / writes purple / other grey)</h2><div id="hourly"></div></div>
 <div class="panel"><h2>RHP4 transport mix &mdash; RPC successes per day, log scale (quic green / siamux blue) <span id="xport-chip" class="chip" style="float:right;margin-left:0">...</span></h2><div id="xport"></div></div>
 <div class="panel"><h2>hostd state &mdash; live API <span id="api-sync" class="chip">...</span></h2><div class="grid" id="state-cards"></div><div class="grid" id="contract-cards" style="display:none;grid-template-columns:repeat(5,1fr);margin-top:10px"></div><div id="alerts"></div></div>
+<div class="panel"><h2>Contract expiration &mdash; stored TB by expiration day <span class="legend" style="background:#3fb950"></span>renewal chain <span class="legend" style="background:#58a6ff"></span>first-term <span id="exp-chip" class="chip" style="float:right;margin-left:0">...</span></h2><div id="exp-hist"><span style="color:var(--dim);font-size:12px">collecting contract data&hellip;</span></div></div>
 <div class="panel"><h2>Data-store read/write traffic &mdash; sectors per hour (reads blue / writes purple), last 48h</h2><div id="vol-charts" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px"></div>
 <table id="vol-table"><thead><tr><th>volume</th><th class="num">used sectors</th><th class="num">total</th><th class="num">full</th><th class="num">failed reads</th><th class="num">failed writes</th><th>status</th></tr></thead><tbody></tbody></table></div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
@@ -181,6 +182,30 @@ function render(d){
     ['pending',sc(cc.pending)+' <small>rejected '+sc(cc.rejected)+'</small>']]
     .map(c=>card(c[0],c[1])).join('');
   }else{cdiv.style.display='none';cdiv.innerHTML='';}
+  // contract expiration histogram — stacked TB/day, renewal chain vs first-term
+  const cex=a.contracts_exp, cdiv2=$('exp-hist'), cchip=$('exp-chip');
+  if(cex&&cex.days&&cex.days.length){
+   const EXW=1000,EXH=150,exd=cex.days,exn=exd.length;
+   const exbw=Math.max(1,Math.floor(EXW/exn)-2);
+   const exmax=Math.max(0.01,...exd.map(r=>r.tb)); // scale by max STACK (pitfall 17)
+   let xsvg=`<svg viewBox="0 0 ${EXW} ${EXH}" preserveAspectRatio="none" width="100%" height="${EXH}">`;
+   exd.forEach((r,i)=>{
+    const exx=i*(EXW/exn)+1;
+    const exhr=r.tb_r/exmax*(EXH-30);          // renewal-chain segment
+    const exhf=(r.tb-r.tb_r)/exmax*(EXH-30);   // first-term segment
+    const ttip=`${r.day}\nstored ${r.tb.toFixed(2)} TB \u00b7 ${r.n} contracts\nrenewal chain: ${r.rn} (${r.tb_r.toFixed(2)} TB)\nfirst-term: ${r.n-r.rn} (${(r.tb-r.tb_r).toFixed(2)} TB)`;
+    xsvg+=`<rect x="${exx}" y="${EXH-20-exhr-exhf}" width="${exbw}" height="${Math.max(exhf,exhf?0.8:0)}" fill="#58a6ff"><title>${ttip}</title></rect>`;
+    xsvg+=`<rect x="${exx}" y="${EXH-20-exhr}" width="${exbw}" height="${Math.max(exhr,exhr?0.8:0)}" fill="#3fb950"><title>${ttip}</title></rect>`;
+   });
+   for(let i=0;i<exn;i+=Math.max(1,Math.ceil(exn/8))){xsvg+=`<text x="${i*(EXW/exn)+2}" y="${EXH-5}" fill="#8b949e" font-size="10">${exd[i].day.slice(5)}</text>`}
+   xsvg+='</svg>';
+   cdiv2.innerHTML=xsvg;
+   cchip.className='chip live';
+   cchip.textContent=`exp 30d: ${cex.next30_tb.toFixed(1)} TB \u00b7 ${cex.next30_n} contracts \u00b7 active ${cex.active_tb.toFixed(1)} TB (${cex.chain_n} renewed chains / ${cex.first_n} first-term)`;
+  }else{
+   cdiv2.innerHTML='<span style="color:var(--dim);font-size:12px">collecting contract data&hellip;</span>';
+   cchip.textContent='...';
+  }
   $('state-cards').innerHTML=cards2.map(c=>card(c[0],c[1])).join('');
   $('state-cards').querySelectorAll('.curbtn').forEach(el=>el.onclick=()=>{
    const st=curState();st[el.dataset.cur]=st[el.dataset.cur]==='usd'?'sc':'usd';
