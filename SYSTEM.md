@@ -112,6 +112,11 @@ and the renewal split: `renewedFrom` set ⇒ the contract is the successor of a
 previous one (the renter has renewed before — "renewal chain"); zero ⇒
 first-term. Whether a contract *will* be renewed is not knowable host-side
 until it happens, so the split reads as renewal history, not prediction. The
+money side of each bucket: **collateral at risk** = `usage.collateral` —
+this IS the consensus `RiskedCollateral()` (`totalCollateral −
+missedHostValue`; verified equal against live contract data, 12-24), i.e.
+what the host burns if it misses proofs on that contract — and **revenue
+earned** = `usage.rpc + storage + ingress + egress` accrued so far. The
 payload rides in the `api_state` snapshot (`api.contracts_exp`), so the hub
 proxies it unchanged; the last payload is carried forward between refreshes
 so the snapshot never loses the histogram.

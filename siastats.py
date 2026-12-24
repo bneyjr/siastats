@@ -790,6 +790,7 @@ class ApiPoller(threading.Thread):
         now_dt = datetime.now(timezone.utc)
         days = {}
         active_tb = chain_tb = 0.0
+        active_col = active_rev = 0.0
         active_n = chain_n = 0
         for c in cs:
             if c.get("status") != "active":
@@ -797,8 +798,19 @@ class ApiPoller(threading.Thread):
             size = float(c.get("filesize") or 0)
             height = int(c.get("expirationHeight") or 0)
             chain = bool((c.get("renewedFrom") or "").strip("0"))
+            # money side: usage.collateral IS the at-risk collateral —
+            # consensus RiskedCollateral() == totalCollateral -
+            # missedHostValue == usage.collateral (verified against live
+            # contract data + coreutils source 12-24). Revenue earned on
+            # the contract so far = rpc + storage + ingress + egress usage.
+            usage = c.get("usage") or {}
+            col = _sc(usage.get("collateral", 0))
+            rev = (_sc(usage.get("rpc", 0)) + _sc(usage.get("storage", 0))
+                   + _sc(usage.get("ingress", 0)) + _sc(usage.get("egress", 0)))
             active_n += 1
             active_tb += size / 1e12
+            active_col += col
+            active_rev += rev
             if chain:
                 chain_n += 1
                 chain_tb += size / 1e12
@@ -807,9 +819,12 @@ class ApiPoller(threading.Thread):
             ).strftime("%Y-%m-%d")
             b = days.get(day)
             if b is None:
-                b = days[day] = {"tb": 0.0, "tb_r": 0.0, "n": 0, "rn": 0}
+                b = days[day] = {"tb": 0.0, "tb_r": 0.0, "n": 0, "rn": 0,
+                                 "col": 0.0, "rev": 0.0}
             b["tb"] += size / 1e12
             b["n"] += 1
+            b["col"] += col
+            b["rev"] += rev
             if chain:
                 b["rn"] += 1
                 b["tb_r"] += size / 1e12
@@ -821,9 +836,12 @@ class ApiPoller(threading.Thread):
             "chain_n": chain_n,
             "first_n": active_n - chain_n,
             "renew_chain_tb": round(chain_tb, 2),
+            "active_col": round(active_col, 2),
+            "active_rev": round(active_rev, 2),
             "days": [
                 {"day": d, "tb": round(v["tb"], 3), "tb_r": round(v["tb_r"], 3),
-                 "n": v["n"], "rn": v["rn"]}
+                 "n": v["n"], "rn": v["rn"],
+                 "col": round(v["col"], 3), "rev": round(v["rev"], 3)}
                 for d, v in sorted(days.items())
             ],
         }
@@ -831,12 +849,17 @@ class ApiPoller(threading.Thread):
         for span, tag in ((7, "next7"), (30, "next30")):
             cut = (now_dt + timedelta(days=span)).strftime("%Y-%m-%d")
             tb = n = 0
+            col = rev = 0.0
             for d, v in days.items():
                 if d < cut:
                     tb += v["tb"]
                     n += v["n"]
+                    col += v["col"]
+                    rev += v["rev"]
             out[tag + "_tb"] = round(tb, 2)
             out[tag + "_n"] = n
+            out[tag + "_col"] = round(col, 2)
+            out[tag + "_rev"] = round(rev, 2)
         return out
 
     def poll_once(self):

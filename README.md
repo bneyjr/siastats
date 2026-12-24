@@ -39,6 +39,14 @@ root@yourhost:~# python3 siastats.py   # one thread tails the log, one serves HT
   split; a chip rolls up expiring-in-30-days TB and contract count. Expiration
   heights are mapped to dates via the 10-min block time anchored at the live
   tip, so the buckets self-correct every refresh
+- **Collateral & revenue at each expiration point** — a second chart under the
+  expiration histogram shows, per expiration day: **collateral at risk**
+  (amber — `usage.collateral`, the at-risk amount the host burns if it misses
+  storage proofs; equals consensus `RiskedCollateral()`) stacked with
+  **revenue earned** (purple — RPC + storage + ingress + egress usage accrued
+  on those contracts so far). Tooltips carry both per day; the chip and
+  summary line roll up expiring-in-30-day and active-total collateral and
+  revenue alongside the TB figures
 - **SC ⇄ USD toggle** — every Sia-coin card (wallet, immature, earned and
   potential revenue, account credits) and the hub fleet cards carry a small
   SC/USD chip: click it to switch that card between siacoin and US dollars.
