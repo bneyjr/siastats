@@ -4,6 +4,41 @@ All notable changes to siastats are documented here. Format follows
 [keepachangelog.com](https://keepachangelog.com); versions follow
 [SemVer](https://semver.org).
 
+## [1.1.0] - 2026-12-28
+
+Windows hosts and old hostd versions, proven on a live Windows node
+(hostd v2.11 upgraded in place to v2.13.1).
+
+### Added
+- **Windows support**: the agent opens `hostd.log` via `CreateFileW` with
+  `FILE_SHARE_READ|WRITE|DELETE` (`open_log_read()`), so hostd v2.13's
+  lumberjack can rename/rotate the log while the agent holds it. Python's
+  builtin `open()` omits share-delete — with a plain handle held, every
+  hostd log write silently fails while the node otherwise looks healthy.
+  Off-Windows the helper falls back to the builtin open.
+- `windows/` deployment scripts, proven end-to-end on a live Windows host:
+  `install-siastats.ps1` (idempotent installer — locates the log and API
+  without assuming a `hostd.yml`, registers a SYSTEM scheduled task, sets
+  Machine-scope `SIASTATS_*` env), `update-siastats.ps1` (one-shot agent
+  update with a partial-download guard), `truncate-hostdlog.ps1`
+  (in-place truncation "rotation" for v2.11 with a 32 MB tail backup and
+  weekly guard task), `fix-apipass.ps1` (poller 401 diagnosis).
+- `tests/test_v211_format.py` — synthetic-data test for the ≤ v2.11 formats:
+  epoch-float and offset `ts` normalization, logger-derived RPC names,
+  `peerAddr` fallback, all asserted against exact UTC minute/hour keys.
+
+### Fixed
+- **hostd ≤ v2.11 log formats**: zap logs emit epoch-float `ts`
+  (`"ts":1798412749.44`) and non-UTC boxes emit RFC3339 with a local
+  offset — both are now normalized to UTC on ingest (previously the tailer
+  crashed on float `ts`, and offset keys made the 5 min/1 h windows render
+  empty every local evening).
+- **v2.11 RHP2/RHP3 RPC lines** carry the RPC name in the logger with an
+  opaque `rpcID`, and rhp2 keys the peer as `peerAddr` — both now fall back
+  correctly, restoring RPC totals, latency buckets and peer attribution.
+  (The peers read/write split degrades to "other" on v2.11 — read and
+  write traffic is indistinguishable inside `ExecuteProgram`.)
+
 ## [1.0.0] - 2026-12-24
 
 First tagged release. The stack has been running in production on a live

@@ -79,6 +79,36 @@ Stats survive **any** way you roll the log:
 A ledger test (`tests/`) exercises the roll styles, chunk-boundary lines,
 checkpoint stops and kill/restart, asserting exact line counts at each step.
 
+## Windows hosts & hostd ≤ v2.11
+
+The agent is pure-stdlib Python and runs unchanged on Windows (scheduled
+task instead of systemd), with two Windows-specific behaviors:
+
+- **Log open with `FILE_SHARE_DELETE`.** On Windows the agent opens
+  `hostd.log` via `CreateFileW` with share READ|WRITE|DELETE
+  (`open_log_read()`), because Python's builtin `open()` omits
+  share-delete — with a plain handle held, hostd v2.13's lumberjack cannot
+  rename the log on rotation and **every log write silently fails** while
+  the node otherwise looks healthy. Off-Windows this falls back to the
+  builtin open.
+- **`hostd ≤ v2.11` log formats.** Old zap logs emit epoch-float `ts`
+  (`1798412749.44`) instead of RFC3339, and non-UTC boxes log RFC3339 with
+  a local offset — both are normalized to UTC on ingest, or every short
+  window (5 min/1 h) renders empty at the local date rollover. v2.11
+  RHP2/RHP3 "RPC success" lines carry the RPC name in the logger
+  (`rhp3.ExecuteProgram`, opaque `rpcID`) and may key the peer as
+  `peerAddr`; both fall back correctly so RPC totals, latency buckets and
+  peer attribution survive. (Read/write split degrades to "other" on
+  v2.11 — indistinguishable inside `ExecuteProgram`.)
+
+`windows/` ships the deployment scripts proven on a live Windows host:
+`install-siastats.ps1` (idempotent installer: locates the log and API
+without assuming a `hostd.yml`, registers a SYSTEM scheduled task),
+`update-siastats.ps1` (one-shot agent update with a partial-download
+guard), `truncate-hostdlog.ps1` (v2.11 has no rotation — in-place
+truncation with a 32 MB tail backup + weekly guard task), and
+`fix-apipass.ps1` (poller 401 diagnosis: password vs port).
+
 ## One-time history import
 
 `backfill_lat.py` folds past logs into the windowed latency histograms and
@@ -189,6 +219,8 @@ and all-time totals at parse time. A multi-GB log becomes a few MB of SQLite:
   histograms **and** windowed top-peers (reads compressed v2.13 rotation
   backups; idempotent)
 - `backfill_xport.py` — one-time history import for the transport-mix chart
+- `windows/` — Windows deployment scripts (installer, one-shot updater,
+  truncate-rotation guard, API-password fix); see "Windows hosts & hostd ≤ v2.11"
 - `SYSTEM.md` — full system documentation: architecture, data model, internals, ops runbook
 - `assets/` — favicon source + design notes
 - `deploy/` — example systemd units
@@ -200,3 +232,5 @@ and all-time totals at parse time. A multi-GB log becomes a few MB of SQLite:
 ## License
 
 MIT — see [LICENSE](LICENSE)
+
+A [Raspberry Productions](https://raspberryproductions.studio) project.

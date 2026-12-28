@@ -59,11 +59,21 @@ Three threads:
 2. **Slow path** — everything else goes through `json.loads` and is bucketed
    as a generic event (level/logger/msg). A hot-type line whose fast
    extraction fails is routed back through the hot aggregation, so the same
-   metric never forks into two tables.
-3. **Buffers** — parsed lines increment in-memory dicts
+   metric never forks into two tables. Timestamp normalization happens here:
+   `hostd ≤ v2.11` zap logs emit epoch-float `ts` and non-UTC boxes emit
+   RFC3339 with a local offset — both are converted to RFC3339 UTC so hour
+   and minute keys stay UTC-aligned. On v2.11 lines the RPC name falls back
+   to the `rhp*` logger suffix (no `rpc` field exists) and the peer falls
+   back to `peerAddr` (rhp2's short key).
+3. **Log open** — on Windows the log is opened via `CreateFileW` with
+   `FILE_SHARE_READ|WRITE|DELETE` (`open_log_read()`); Python's builtin
+   `open()` omits share-delete, which blocks hostd v2.13's lumberjack
+   rename and silently fails every log write. Off-Windows this is the
+   builtin `open`.
+4. **Buffers** — parsed lines increment in-memory dicts
    (`events`, per-hour RPC buckets, per-peer totals, latency histogram
    buckets — all-time **and** minute-grained — notable-event queue).
-4. **Commit** — every 5 seconds (and mid-backlog, same interval) buffers are
+5. **Commit** — every 5 seconds (and mid-backlog, same interval) buffers are
    flushed with `INSERT ... ON CONFLICT DO UPDATE` in one SQLite
    transaction, together with the checkpoint. Counters are seeded from the
    DB on startup so totals never reset.

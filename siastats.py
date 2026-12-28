@@ -162,6 +162,36 @@ CREATE INDEX IF NOT EXISTS idx_events_hour ON events(hour);
 """
 
 
+def open_log_read(path):
+    """Open the log for reading. On Windows use CreateFileW with
+    FILE_SHARE_READ|WRITE|DELETE so hostd's lumberjack can RENAME/rotate
+    the file while we hold it; Python's builtin open() omits share-delete,
+    which silently breaks hostd log rotation (writes fail after the
+    first rename collision). Falls back to builtin open elsewhere."""
+    if os.name == "nt":
+        try:
+            import ctypes, msvcrt
+            GENERIC_READ = 0x80000000
+            FILE_SHARE_RW_D = 0x7          # READ | WRITE | DELETE
+            OPEN_EXISTING = 3
+            INVALID = 0xFFFFFFFFFFFFFFFF
+            k32 = ctypes.windll.kernel32
+            k32.CreateFileW.restype = ctypes.c_void_p
+            k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32,
+                                        ctypes.c_uint32, ctypes.c_void_p,
+                                        ctypes.c_uint32, ctypes.c_uint32,
+                                        ctypes.c_void_p]
+            h = k32.CreateFileW(path, GENERIC_READ, FILE_SHARE_RW_D,
+                                None, OPEN_EXISTING, 0x80, None)
+            if h is None or h == INVALID:
+                raise OSError("CreateFileW failed for %s" % path)
+            fd = msvcrt.open_osfhandle(h, 0)   # 0 = _O_RDONLY
+            return os.fdopen(fd, "rb")
+        except Exception:
+            pass
+    return open(path, "rb")
+
+
 class Tailer(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
@@ -227,6 +257,23 @@ class Tailer(threading.Thread):
             self.bad_lines += 1
             return
         ts = obj.get("ts") or ts
+        if isinstance(ts, (int, float)):
+            # hostd <= v2.11 zap logs emit epoch floats (production encoder
+            # default); v2.13+ emit RFC3339 strings. Normalize so every
+            # downstream consumer (hour bucketing, notable rows, last_ts)
+            # sees the string shape.
+            try:
+                ts = datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except (OverflowError, OSError, ValueError):
+                ts = None
+        elif isinstance(ts, str) and ts and not ts.endswith("Z"):
+            # hostd on non-UTC boxes logs RFC3339 WITH a local offset
+            # (e.g. -05:00 on Denver); hour keys must be UTC or the short
+            # windows (5m/1h) render empty every evening at date rollover.
+            try:
+                ts = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                pass
         lvl = obj.get("level", "?")
         lg = obj.get("logger", "-")
         msg = obj.get("msg", "?")
@@ -234,7 +281,16 @@ class Tailer(threading.Thread):
             # reached the slow path because a field failed fast extraction;
             # still belongs in RPC stats, not the events table
             rpc = obj.get("rpc")
-            peer = str(obj.get("peerAddress") or "?")
+            if rpc is None:
+                # hostd <= v2.11 RHP2/RHP3 lines carry the RPC name in the
+                # logger (e.g. "rhp3.ExecuteProgram") with an opaque rpcID.
+                lg0 = lg or ""
+                if lg0.startswith("rhp") and "." in lg0:
+                    rpc = lg0.split(".", 1)[1]
+            peer = obj.get("peerAddress")
+            if peer is None:
+                peer = obj.get("peerAddr")     # rhp2 uses the short key
+            peer = str(peer or "?")
             if peer.startswith("["):
                 peer = peer[1:peer.find("]")]
             elif ":" in peer:
@@ -556,7 +612,7 @@ class Tailer(threading.Thread):
                         break
                 except OSError:
                     continue
-        self.f = open(LOG_PATH, "rb")
+        self.f = open_log_read(LOG_PATH)
         if ck_ino is not None and ck_ino == pst.st_ino and ck_off <= pst.st_size:
             self.f.seek(ck_off)
             self.pos = ck_off
@@ -623,7 +679,7 @@ class Tailer(threading.Thread):
                                  % (st.st_ino, pst.st_ino))
                         self.rotations += 1
                         self.f.close()
-                        self.f = open(LOG_PATH, "rb")
+                        self.f = open_log_read(LOG_PATH)
                         self.pos = 0
                         self.buf = b""
                         eof_seen = False
