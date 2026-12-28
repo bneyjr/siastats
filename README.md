@@ -15,7 +15,19 @@ root@yourhost:~# python3 siastats.py   # one thread tails the log, one serves HT
 
 ## Screenshots
 
-From a live production node (dark theme is the only theme):
+From the live dashboard — the traffic, expiration, volume and latency shots
+come from a production node; the fleet and summary-card shots use demo data
+(three nodes, placeholder wallets):
+
+**Multi-node hub, Fleet overview** — one port, per-node cards: live status,
+sync, wallet, earned revenue, ingest rate, errors, capacity fill:
+
+![Fleet overview](assets/screenshots/fleet-overview.png)
+
+**Node state cards** — wallet / immature / earned & potential revenue / account
+credits (each with the SC ⇄ USD chip), sync state, contract counts by status:
+
+![Node summary cards](assets/screenshots/node-summary.png)
 
 **RPC traffic, last 48 hours** — sector reads (blue) / writes (purple) / other
 (grey) per hour, with the RHP4 transport mix (QUIC vs siamux) per day:
