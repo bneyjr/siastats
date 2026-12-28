@@ -13,6 +13,31 @@ external JS/chart CDN, no database server.
 root@yourhost:~# python3 siastats.py   # one thread tails the log, one serves HTTP
 ```
 
+## Screenshots
+
+From a live production node (dark theme is the only theme):
+
+**RPC traffic, last 48 hours** — sector reads (blue) / writes (purple) / other
+(grey) per hour, with the RHP4 transport mix (QUIC vs siamux) per day:
+
+![RPC traffic, last 48 hours](assets/screenshots/rpc-traffic.png)
+
+**Contract expiration histogram** — stored TB by expiration day, stacked by
+renewal chain (green) vs first-term (blue), with collateral-at-risk and
+revenue-earned per day:
+
+![Contract expiration histogram](assets/screenshots/contracts-expiration.png)
+
+**Per data-store traffic** — hourly read/write sectors per volume, straight
+from hostd's own counters:
+
+![Per-volume read/write traffic](assets/screenshots/volumes-traffic.png)
+
+**Latency distribution** — per-RPC latency histograms with selectable windows
+(5 min → all time):
+
+![Latency distribution](assets/screenshots/latency.png)
+
 ## What you get
 
 - **RPC traffic** — 48-hour chart of sector reads/writes per hour, per-RPC-type
