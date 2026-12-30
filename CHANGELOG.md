@@ -4,6 +4,23 @@ All notable changes to siastats are documented here. Format follows
 [keepachangelog.com](https://keepachangelog.com); versions follow
 [SemVer](https://semver.org).
 
+## [1.1.1] - 2026-12-30
+
+### Fixed
+- **Windows rotation freeze**: when hostd's lumberjack rotated the log on
+  Windows, the live rotation check (fd-vs-path `st_ino` compare) never
+  fired, leaving the tailer parked on the renamed file forever — the
+  dashboard froze at the last pre-rotation line while hostd kept writing
+  the fresh log. Rotation is now also detected by a size guard
+  (`path_rotated()`): the live path can never be smaller than the tailer's
+  read offset unless it is a different file, so the check is immune to
+  `st_ino` quirks on Windows and cannot false-fire on the same file. The
+  restart path (checkpoint resume) got the same guard, so a restart during
+  a rotation can no longer seek into the wrong file.
+- The rotation switch now opens the new file before closing the old fd,
+  and transient `stat`/`open` failures during the rotation window are
+  retried on the next poll instead of crashing the follow loop.
+
 ## [1.1.0] - 2026-12-28
 
 Windows hosts and old hostd versions, proven on a live Windows node

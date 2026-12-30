@@ -192,6 +192,21 @@ def open_log_read(path):
     return open(path, "rb")
 
 
+def path_rotated(st_fd, pst, pos):
+    """True if LOG_PATH now points to a different file than the open fd.
+    The inode compare is primary (exact rename/recreate detection). The size
+    guard is the Windows-safe fallback: os.fstat on a msvcrt.open_osfhandle
+    fd can report a st_ino that does NOT differ from a path-stat of a NEW
+    file on some Windows builds, leaving the tailer parked on a renamed file
+    forever (seen live on the Denver node: tailer frozen at the last
+    pre-rotation line while hostd wrote the fresh log). The live path can
+    never be smaller than our read offset unless it is a different file,
+    so this can never false-fire on the same file."""
+    if pst.st_ino != st_fd.st_ino:
+        return True
+    return pst.st_size < pos
+
+
 class Tailer(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
@@ -583,10 +598,12 @@ class Tailer(threading.Thread):
                 ck_off = int(row[0])
         except Exception:
             pass
-        if ck_ino is not None and ck_ino != pst.st_ino:
-            # rotated while we were down: try to finish the moved file by inode
-            self.log("checkpoint inode mismatch (ckpt=%s, live=%s); hunting moved file"
-                     % (ck_ino, pst.st_ino))
+        if ck_ino is not None and (ck_ino != pst.st_ino or ck_off > pst.st_size):
+            # rotated (or the live file was recreated/truncated) while we
+            # were down: try to finish the moved file by inode
+            self.log("checkpoint mismatch (ckpt ino=%s off=%s, live ino=%s size=%s);"
+                     " hunting moved file"
+                     % (ck_ino, ck_off, pst.st_ino, pst.st_size))
             base = os.path.basename(LOG_PATH)
             stem = base[:-4] if base.endswith(".log") else base
             d = os.path.dirname(LOG_PATH)
@@ -674,12 +691,17 @@ class Tailer(threading.Thread):
                 # at EOF on this fd; check the live path for rotation
                 try:
                     pst = os.stat(LOG_PATH)
-                    if pst.st_ino != st.st_ino:
-                        self.log("rotation detected (inode %d -> %d); drained old file"
-                                 % (st.st_ino, pst.st_ino))
+                    if path_rotated(st, pst, self.pos):
+                        self.log("rotation detected (fd ino %s, path ino %s, "
+                                 "path size %s, pos %d); switching to live file"
+                                 % (st.st_ino, pst.st_ino, pst.st_size, self.pos))
                         self.rotations += 1
+                        # open the new file BEFORE closing the old fd so a
+                        # transient open failure cannot leave us fd-less
+                        # (crash -> resume -> wrong-file seek)
+                        nf = open_log_read(LOG_PATH)
                         self.f.close()
-                        self.f = open_log_read(LOG_PATH)
+                        self.f = nf
                         self.pos = 0
                         self.buf = b""
                         eof_seen = False
@@ -692,7 +714,9 @@ class Tailer(threading.Thread):
                         eof_seen = True
                         self._backlog_active = False
                         self.meta_set("backlog_active", 0)
-                except FileNotFoundError:
+                except OSError:
+                    # transient (path mid-rotation, sharing violation): the
+                    # branch has no side effects, just retry next poll
                     pass
             now = time.time()
             if now - last_commit >= COMMIT_INTERVAL:
