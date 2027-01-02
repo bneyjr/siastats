@@ -78,6 +78,8 @@ const $=id=>document.getElementById(id);
 const esc=s=>{const d=document.createElement('div');d.textContent=s==null?'':String(s);return d.innerHTML};
 const fmt=n=>n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);
 function card(k,v){return `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`}
+// true if version a is newer than b; a pre-release (-beta, -rc) ranks below its release
+function isNewer(a,b){const parse=v=>/^v?(\d+(?:\.\d+)*)(?:-([^+]+))?/.exec(v||''); const x=parse(a), y=parse(b); if(!x||!y) return false; const cmp=(p,q)=>p.localeCompare(q,'en',{numeric:true}); const core=cmp(x[1],y[1]); if(core) return core>0; if(!x[2]||!y[2]) return !x[2]&&!y[2]; return cmp(x[2],y[2])>0;}
 let maxHour=0;
 function render(d){
  window.__last=d;
@@ -86,7 +88,7 @@ function render(d){
  const chip=$('status-chip');
  if(s.backlog_active){chip.className='chip catch';chip.textContent='catching up '+Math.min(100,Math.round(100*s.backlog_done/Math.max(1,s.backlog_total)))+'%';$('backlog-wrap').style.display='block';$('backlog-bar').style.width=Math.min(100,100*s.backlog_done/Math.max(1,s.backlog_total))+'%'}
  else{chip.className='chip live';chip.textContent='LIVE';$('backlog-wrap').style.display='none'}
- $('hostd-info').textContent=`hostd ${d.hostd.version}${d.hostd.latest&&d.hostd.latest!==d.hostd.version?' (update: '+d.hostd.latest+' available)':''} · ${d.hostd.network} · node restarts in log: ${d.hostd.restarts}`;
+ $('hostd-info').textContent=`hostd ${d.hostd.version}${isNewer(d.hostd.latest,d.hostd.version)?' (update: '+d.hostd.latest+' available)':''} · ${d.hostd.network} · node restarts in log: ${d.hostd.restarts}`;
  $('last-ts').textContent=s.last_line_ts||'-';
  $('rate').textContent=s.rate_lps;
  $('rots').textContent=s.rotations;
