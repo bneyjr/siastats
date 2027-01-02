@@ -508,87 +508,105 @@ class Tailer(threading.Thread):
         self.meta_set("monitor_uptime", int(time.time() - self.boot))
 
         cur = self.db.cursor()
-        cur.execute("BEGIN")
-        if self.ev:
-            cur.executemany(
-                "INSERT INTO events(hour,level,logger,msg,count,last_seen) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(hour,level,logger,msg) DO UPDATE SET "
-                "count=count+excluded.count, last_seen=MAX(last_seen, excluded.last_seen)",
-                [(k[0], k[1], k[2], k[3], v[0], v[1]) for k, v in self.ev.items()])
-            self.ev.clear()
-        if self.rpcbuf:
-            cur.executemany(
-                "INSERT INTO rpc(hour,rpc,peer,count,esum,emax) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(hour,rpc,peer) DO UPDATE SET "
-                "count=count+excluded.count, esum=esum+excluded.esum, "
-                "emax=MAX(emax, excluded.emax)",
-                [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in self.rpcbuf.items()])
-            self.rpcbuf.clear()
-        if self.rpctot:
-            cur.executemany(
-                "INSERT INTO rpc_tot(rpc,count,esum,emax) VALUES(?,?,?,?) "
-                "ON CONFLICT(rpc) DO UPDATE SET count=count+excluded.count, "
-                "esum=esum+excluded.esum, emax=MAX(emax, excluded.emax)",
-                [(k, v[0], v[1], v[2]) for k, v in self.rpctot.items()])
-            self.rpctot.clear()
-        if self.peerbuf:
-            cur.executemany(
-                "INSERT INTO peers(peer,reads,writes,other,first_seen,last_seen) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(peer) DO UPDATE SET "
-                "reads=reads+excluded.reads, writes=writes+excluded.writes, "
-                "other=other+excluded.other, last_seen=excluded.last_seen",
-                [(k, v[0], v[1], v[2], v[3], v[4]) for k, v in self.peerbuf.items()])
-            self.peerbuf.clear()
-        if self.latbuf:
-            cur.executemany(
-                "INSERT INTO lat(rpc,bucket,count) VALUES(?,?,?) "
-                "ON CONFLICT(rpc,bucket) DO UPDATE SET count=count+excluded.count",
-                [(k[0], k[1], v) for k, v in self.latbuf.items()])
-            self.latbuf.clear()
-        if self.latmin:
-            cur.executemany(
-                "INSERT INTO lat_min(minute,rpc,bucket,count) VALUES(?,?,?,?) "
-                "ON CONFLICT(minute,rpc,bucket) DO UPDATE SET count=count+excluded.count",
-                [(k[0], k[1], k[2], v) for k, v in self.latmin.items()])
-            self.latmin.clear()
-        if self.peermin:
-            cur.executemany(
-                "INSERT INTO peer_min(minute,peer,reads,writes,other) VALUES(?,?,?,?,?) "
-                "ON CONFLICT(minute,peer) DO UPDATE SET "
-                "reads=reads+excluded.reads, writes=writes+excluded.writes, "
-                "other=other+excluded.other",
-                [(k[0], k[1], v[0], v[1], v[2]) for k, v in self.peermin.items()])
-            self.peermin.clear()
-        if self.xportbuf:
-            cur.executemany(
-                "INSERT INTO xport_hour(hour,logger,count) VALUES(?,?,?) "
-                "ON CONFLICT(hour,logger) DO UPDATE SET count=count+excluded.count",
-                [(k[0], k[1], v) for k, v in self.xportbuf.items()])
-            self.xportbuf.clear()
-        if self.lifebuf:
-            cur.executemany(
-                "INSERT OR IGNORE INTO life_events(ts, rpc, peer) VALUES(?,?,?)",
-                self.lifebuf)
-            self.lifebuf.clear()
-        if self.notable_q:
-            cur.executemany(
-                "INSERT INTO notable(ts,level,logger,msg,detail) VALUES(?,?,?,?,?)",
-                self.notable_q)
-            self.notable_q.clear()
-        incr = {k[len("__incr__"):]: v for k, v in self.meta.items() if k.startswith("__incr__")}
-        for k in list(incr):
-            self.meta.pop("__incr__" + k, None)
-        plain = {}
-        for k, v in self.meta.items():
-            plain[k] = v
+        # Transaction hygiene: buffered state is consumed only AFTER a
+        # successful COMMIT and every failure path ROLLBACKs. A transient
+        # 'database is locked' mid-flush used to skip COMMIT and leave the
+        # connection inside an open transaction, wedging the tailer
+        # permanently ('cannot start a transaction within a transaction'
+        # on every later BEGIN — Sia-2 frozen 10:36-19:00Z, 2027-01-02).
+        committed = []   # buffers to clear once COMMIT lands
+        incr_keys = []
+        try:
+            cur.execute("BEGIN")
+            if self.ev:
+                cur.executemany(
+                    "INSERT INTO events(hour,level,logger,msg,count,last_seen) VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(hour,level,logger,msg) DO UPDATE SET "
+                    "count=count+excluded.count, last_seen=MAX(last_seen, excluded.last_seen)",
+                    [(k[0], k[1], k[2], k[3], v[0], v[1]) for k, v in self.ev.items()])
+                committed.append(self.ev)
+            if self.rpcbuf:
+                cur.executemany(
+                    "INSERT INTO rpc(hour,rpc,peer,count,esum,emax) VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(hour,rpc,peer) DO UPDATE SET "
+                    "count=count+excluded.count, esum=esum+excluded.esum, "
+                    "emax=MAX(emax, excluded.emax)",
+                    [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in self.rpcbuf.items()])
+                committed.append(self.rpcbuf)
+            if self.rpctot:
+                cur.executemany(
+                    "INSERT INTO rpc_tot(rpc,count,esum,emax) VALUES(?,?,?,?) "
+                    "ON CONFLICT(rpc) DO UPDATE SET count=count+excluded.count, "
+                    "esum=esum+excluded.esum, emax=MAX(emax, excluded.emax)",
+                    [(k, v[0], v[1], v[2]) for k, v in self.rpctot.items()])
+                committed.append(self.rpctot)
+            if self.peerbuf:
+                cur.executemany(
+                    "INSERT INTO peers(peer,reads,writes,other,first_seen,last_seen) VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(peer) DO UPDATE SET "
+                    "reads=reads+excluded.reads, writes=writes+excluded.writes, "
+                    "other=other+excluded.other, last_seen=excluded.last_seen",
+                    [(k, v[0], v[1], v[2], v[3], v[4]) for k, v in self.peerbuf.items()])
+                committed.append(self.peerbuf)
+            if self.latbuf:
+                cur.executemany(
+                    "INSERT INTO lat(rpc,bucket,count) VALUES(?,?,?) "
+                    "ON CONFLICT(rpc,bucket) DO UPDATE SET count=count+excluded.count",
+                    [(k[0], k[1], v) for k, v in self.latbuf.items()])
+                committed.append(self.latbuf)
+            if self.latmin:
+                cur.executemany(
+                    "INSERT INTO lat_min(minute,rpc,bucket,count) VALUES(?,?,?,?) "
+                    "ON CONFLICT(minute,rpc,bucket) DO UPDATE SET count=count+excluded.count",
+                    [(k[0], k[1], k[2], v) for k, v in self.latmin.items()])
+                committed.append(self.latmin)
+            if self.peermin:
+                cur.executemany(
+                    "INSERT INTO peer_min(minute,peer,reads,writes,other) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(minute,peer) DO UPDATE SET "
+                    "reads=reads+excluded.reads, writes=writes+excluded.writes, "
+                    "other=other+excluded.other",
+                    [(k[0], k[1], v[0], v[1], v[2]) for k, v in self.peermin.items()])
+                committed.append(self.peermin)
+            if self.xportbuf:
+                cur.executemany(
+                    "INSERT INTO xport_hour(hour,logger,count) VALUES(?,?,?) "
+                    "ON CONFLICT(hour,logger) DO UPDATE SET count=count+excluded.count",
+                    [(k[0], k[1], v) for k, v in self.xportbuf.items()])
+                committed.append(self.xportbuf)
+            if self.lifebuf:
+                cur.executemany(
+                    "INSERT OR IGNORE INTO life_events(ts, rpc, peer) VALUES(?,?,?)",
+                    self.lifebuf)
+                committed.append(self.lifebuf)
+            if self.notable_q:
+                cur.executemany(
+                    "INSERT INTO notable(ts,level,logger,msg,detail) VALUES(?,?,?,?,?)",
+                    self.notable_q)
+                committed.append(self.notable_q)
+            incr_keys = [k for k in self.meta if k.startswith("__incr__")]
+            plain = {k: v for k, v in self.meta.items()
+                     if not k.startswith("__incr__")}
+            for k, v in plain.items():
+                cur.execute("INSERT INTO meta(key,value) VALUES(?,?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, str(v)))
+            for k in incr_keys:
+                cur.execute("INSERT INTO meta(key,value) VALUES(?,1) "
+                            "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+                            (k[len("__incr__"):],))
+            cur.execute("COMMIT")
+        except Exception:
+            try:
+                cur.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        # COMMIT landed — now safe to consume the buffered state
+        for _buf in committed:
+            _buf.clear()
+        for k in incr_keys:
+            self.meta.pop(k, None)
         self.meta.clear()
-        for k, v in plain.items():
-            cur.execute("INSERT INTO meta(key,value) VALUES(?,?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, str(v)))
-        for k, v in incr.items():
-            cur.execute("INSERT INTO meta(key,value) VALUES(?,1) "
-                        "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1", (k,))
-        cur.execute("COMMIT")
 
         self._flush_no += 1
         # trim notable ring + old hourly buckets periodically
@@ -596,24 +614,30 @@ class Tailer(threading.Thread):
         if self._flush_no % 40 == 0 or now - self._last_trim > 3600:
             self._last_trim = now
             cur = self.db.cursor()
-            cur.execute("BEGIN")
             try:
-                cur.execute("SELECT MAX(id) FROM notable")
-                row = cur.fetchone()
-                if row and row[0] and row[0] > NOTABLE_MAX + 200:
-                    cur.execute("DELETE FROM notable WHERE id <= ?", (row[0] - NOTABLE_MAX,))
-                cutoff = utc_hour_str(KEEP_HOURS)
-                cur.execute("DELETE FROM events WHERE hour < ?", (cutoff,))
-                cur.execute("DELETE FROM rpc WHERE hour < ?", (cutoff,))
-                cur.execute("DELETE FROM xport_hour WHERE hour < ?", (cutoff,))
-                # minute-grain latency/peer data only backs the 48h windows; keep a 49h pad
-                cur.execute("DELETE FROM lat_min WHERE minute < ?",
-                            (utc_minute_str(49 * 60),))
-                cur.execute("DELETE FROM peer_min WHERE minute < ?",
-                            (utc_minute_str(49 * 60),))
+                cur.execute("BEGIN")
+                try:
+                    cur.execute("SELECT MAX(id) FROM notable")
+                    row = cur.fetchone()
+                    if row and row[0] and row[0] > NOTABLE_MAX + 200:
+                        cur.execute("DELETE FROM notable WHERE id <= ?", (row[0] - NOTABLE_MAX,))
+                    cutoff = utc_hour_str(KEEP_HOURS)
+                    cur.execute("DELETE FROM events WHERE hour < ?", (cutoff,))
+                    cur.execute("DELETE FROM rpc WHERE hour < ?", (cutoff,))
+                    cur.execute("DELETE FROM xport_hour WHERE hour < ?", (cutoff,))
+                    # minute-grain latency/peer data only backs the 48h windows; keep a 49h pad
+                    cur.execute("DELETE FROM lat_min WHERE minute < ?",
+                                (utc_minute_str(49 * 60),))
+                    cur.execute("DELETE FROM peer_min WHERE minute < ?",
+                                (utc_minute_str(49 * 60),))
+                except Exception:
+                    pass
+                cur.execute("COMMIT")
             except Exception:
-                pass
-            cur.execute("COMMIT")
+                try:
+                    cur.execute("ROLLBACK")
+                except Exception:
+                    pass
 
     # ---------------- tailing ----------------
 
@@ -1345,74 +1369,87 @@ class ApiPoller(threading.Thread):
             out["renters"] = self._renters
 
         db = sqlite3.connect(DB_PATH, timeout=30)
-        cur = db.cursor()
-        cur.execute("BEGIN")
-        cur.executemany(
-            "INSERT INTO vol_hour(hour, volume_id, path, reads, writes, "
-            "failed_reads, failed_writes, used_sectors, total_sectors) "
-            "VALUES(?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(hour, volume_id) DO UPDATE SET "
-            "reads=reads+excluded.reads, writes=writes+excluded.writes, "
-            "failed_reads=failed_reads+excluded.failed_reads, "
-            "failed_writes=failed_writes+excluded.failed_writes, "
-            "path=excluded.path, used_sectors=excluded.used_sectors, "
-            "total_sectors=excluded.total_sectors",
-            vol_rows)
-        cur.execute(
-            "INSERT INTO state_hour(hour, wallet, immature, unconfirmed, "
-            "earned_rpc, earned_storage, earned_ingress, earned_egress, "
-            "accounts_active, accounts_balance, height, peers) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(hour) DO UPDATE SET wallet=excluded.wallet, "
-            "immature=excluded.immature, unconfirmed=excluded.unconfirmed, "
-            "earned_rpc=excluded.earned_rpc, earned_storage=excluded.earned_storage, "
-            "earned_ingress=excluded.earned_ingress, earned_egress=excluded.earned_egress, "
-            "accounts_active=excluded.accounts_active, "
-            "accounts_balance=excluded.accounts_balance, "
-            "height=excluded.height, peers=excluded.peers",
-            (hour,
-             str(wallet.get("spendable", "0")), str(wallet.get("immature", "0")),
-             str(wallet.get("unconfirmed", "0")),
-             str(earned.get("rpc", "0")), str(earned.get("storage", "0")),
-             str(earned.get("ingress", "0")), str(earned.get("egress", "0")),
-             out["accounts"]["active"], str(metrics.get("accounts", {}).get("balance", "0")),
-             out["height"], out["syncer_peers"]))
-        # per-renter cumulative snapshots — upsert the latest cumulative
-        # value per (minute, renter) and trim beyond the retention window
-        if self._renter_rows:
+        # Same transaction hygiene as the tailer flush: ROLLBACK on any
+        # failure so this connection can never sit inside an open
+        # transaction holding the WAL write lock (that lock is what
+        # starved the tailer's flush on 2027-01-02 and wedged Sia-2).
+        try:
+            cur = db.cursor()
+            cur.execute("BEGIN")
             cur.executemany(
-                "INSERT INTO renter_ts(minute, rkey, contracts, "
-                "stored_bytes, ingress, egress) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(minute, rkey) DO UPDATE SET "
-                "contracts=excluded.contracts, "
-                "stored_bytes=excluded.stored_bytes, "
-                "ingress=excluded.ingress, egress=excluded.egress",
-                self._renter_rows)
-            cur.execute("DELETE FROM renter_ts WHERE minute < ?",
-                        (utc_minute_str(RENTER_KEEP_MIN),))
-            self._renter_rows = []
-        # renter<->IP attribution — computed BEFORE the snapshot is
-        # serialized; SELECTs on this connection see the uncommitted
-        # renter_ts rows just written above, so a fresh deploy attributes
-        # on its very first poll
-        if self._renters is not None:
+                "INSERT INTO vol_hour(hour, volume_id, path, reads, writes, "
+                "failed_reads, failed_writes, used_sectors, total_sectors) "
+                "VALUES(?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(hour, volume_id) DO UPDATE SET "
+                "reads=reads+excluded.reads, writes=writes+excluded.writes, "
+                "failed_reads=failed_reads+excluded.failed_reads, "
+                "failed_writes=failed_writes+excluded.failed_writes, "
+                "path=excluded.path, used_sectors=excluded.used_sectors, "
+                "total_sectors=excluded.total_sectors",
+                vol_rows)
+            cur.execute(
+                "INSERT INTO state_hour(hour, wallet, immature, unconfirmed, "
+                "earned_rpc, earned_storage, earned_ingress, earned_egress, "
+                "accounts_active, accounts_balance, height, peers) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(hour) DO UPDATE SET wallet=excluded.wallet, "
+                "immature=excluded.immature, unconfirmed=excluded.unconfirmed, "
+                "earned_rpc=excluded.earned_rpc, earned_storage=excluded.earned_storage, "
+                "earned_ingress=excluded.earned_ingress, earned_egress=excluded.earned_egress, "
+                "accounts_active=excluded.accounts_active, "
+                "accounts_balance=excluded.accounts_balance, "
+                "height=excluded.height, peers=excluded.peers",
+                (hour,
+                 str(wallet.get("spendable", "0")), str(wallet.get("immature", "0")),
+                 str(wallet.get("unconfirmed", "0")),
+                 str(earned.get("rpc", "0")), str(earned.get("storage", "0")),
+                 str(earned.get("ingress", "0")), str(earned.get("egress", "0")),
+                 out["accounts"]["active"], str(metrics.get("accounts", {}).get("balance", "0")),
+                 out["height"], out["syncer_peers"]))
+            # per-renter cumulative snapshots — upsert the latest cumulative
+            # value per (minute, renter) and trim beyond the retention window
+            if self._renter_rows:
+                cur.executemany(
+                    "INSERT INTO renter_ts(minute, rkey, contracts, "
+                    "stored_bytes, ingress, egress) VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(minute, rkey) DO UPDATE SET "
+                    "contracts=excluded.contracts, "
+                    "stored_bytes=excluded.stored_bytes, "
+                    "ingress=excluded.ingress, egress=excluded.egress",
+                    self._renter_rows)
+                cur.execute("DELETE FROM renter_ts WHERE minute < ?",
+                            (utc_minute_str(RENTER_KEEP_MIN),))
+                self._renter_rows = []
+            # renter<->IP attribution — computed BEFORE the snapshot is
+            # serialized; SELECTs on this connection see the uncommitted
+            # renter_ts rows just written above, so a fresh deploy attributes
+            # on its very first poll
+            if self._renters is not None:
+                try:
+                    self.attach_renter_ips(cur, self._renters)
+                except Exception as e:
+                    self.log("renter IP attribution failed: %r" % e)
+                try:
+                    pt = (tip or {}).get("prevTimestamps") or []
+                    tip_ts = datetime.strptime(pt[-1], "%Y-%m-%dT%H:%M:%SZ") \
+                        .replace(tzinfo=timezone.utc).timestamp() if pt else None
+                    self.attach_neg_ips(cur, self._renters, self._cs,
+                                        out.get("height", 0), tip_ts)
+                except Exception as e:
+                    self.log("signed-negotiation attach failed: %r" % e)
+            cur.execute("INSERT INTO meta(key, value) VALUES('api_state', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (json.dumps(out),))
+            cur.execute("COMMIT")
+        except Exception as e:
             try:
-                self.attach_renter_ips(cur, self._renters)
-            except Exception as e:
-                self.log("renter IP attribution failed: %r" % e)
-            try:
-                pt = (tip or {}).get("prevTimestamps") or []
-                tip_ts = datetime.strptime(pt[-1], "%Y-%m-%dT%H:%M:%SZ") \
-                    .replace(tzinfo=timezone.utc).timestamp() if pt else None
-                self.attach_neg_ips(cur, self._renters, self._cs,
-                                    out.get("height", 0), tip_ts)
-            except Exception as e:
-                self.log("signed-negotiation attach failed: %r" % e)
-        cur.execute("INSERT INTO meta(key, value) VALUES('api_state', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (json.dumps(out),))
-        cur.execute("COMMIT")
-        db.close()
+                db.rollback()
+            except Exception:
+                pass
+            self.log("poller db write failed: %r" % e)
+            raise
+        finally:
+            db.close()
 
 APIPOLLER = ApiPoller()
 

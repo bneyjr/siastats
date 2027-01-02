@@ -4,6 +4,26 @@ All notable changes to siastats are documented here. Format follows
 [keepachangelog.com](https://keepachangelog.com); versions follow
 [SemVer](https://semver.org).
 
+## [1.2.2] - 2027-01-02
+
+### Fixed
+- **Tailer wedge on transient SQLite lock contention (Sia-2 outage,
+  2027-01-02, agent frozen 10:36-19:00Z)** — a single
+  `OperationalError('database is locked')` during a flush left the
+  tailer's connection inside an open transaction (there was no ROLLBACK
+  path), so every subsequent `BEGIN` failed with `cannot start a
+  transaction within a transaction` while the API poller kept serving
+  fresh snapshots — the dashboard still looked LIVE but `last_line_ts`
+  was frozen. All three explicit `BEGIN..COMMIT` sites (tailer flush,
+  periodic trim, and the poller's vol_hour/state_hour/renter_ts write)
+  now ROLLBACK on any failure, and the flush consumes its buffered
+  aggregates only AFTER COMMIT — a locked flush preserves every buffer
+  (events, rpc, peers, lat, xport, life, notable, meta `__incr__` keys),
+  so the follow loop's 5s retry lands the data exactly once with no
+  double counting. Regression-tested in `tests/test_flush_rollback.py`
+  (15 checks: lock raised, rollback, buffer/meta preservation,
+  exactly-once counts, connection stays usable).
+
 ## [1.2.1] - 2027-01-02
 
 ### Added
