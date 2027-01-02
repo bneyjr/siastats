@@ -14,7 +14,7 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 
-sys.path.insert(0, "/root/siastats")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 W = "/tmp/renter-rollup-test"
 shutil.rmtree(W, ignore_errors=True)
 os.makedirs(W)
@@ -163,18 +163,21 @@ check(rc["write_ip"] is None,
 # sole-candidate rule, exercised directly: a constant delta series with
 # exactly ONE candidate IP still assigns (corr null downstream)
 bi = siastats.ApiPoller._best_ip(
-    {"x": 5, "y": 5, "z": 5}, {"1.1.1.1:1": {"x": 1, "y": 1, "z": 1}},
+    {"x": 5, "y": 5, "z": 5}, {"1.1.1.1:1": {"x": 10, "y": 10, "z": 10}},
     "writes")
-check(bi == {"ip": "1.1.1.1:1", "corr": None, "writes": 3},
+check(bi == {"ip": "1.1.1.1:1", "corr": None, "writes": 30},
       "sole candidate + constant series -> assigned, corr null")
 check(siastats.ApiPoller._best_ip(
     {"x": 5, "y": 5, "z": 5},
-    {"1.1.1.1:1": {"x": 1, "y": 1, "z": 1}, "2.2.2.2:2": {"x": 1, "y": 1, "z": 1}},
+    {"1.1.1.1:1": {"x": 10, "y": 10, "z": 10}, "2.2.2.2:2": {"x": 10, "y": 10, "z": 10}},
     "writes") is None, "two constant candidates -> withheld")
 check(siastats.ApiPoller._best_ip(
-    {"x": 5}, {"1.1.1.1:1": {"x": 1}}, "writes")
-    == {"ip": "1.1.1.1:1", "corr": None, "writes": 1},
-      "1-bucket burst + sole writer -> assigned (corr unscoreable)")
+    {"x": 5}, {"1.1.1.1:1": {"x": 1}}, "writes") is None,
+      "1-RPC one-burst writer -> below MIN_ATTR_RPC evidence floor, withheld")
+check(siastats.ApiPoller._best_ip(
+    {"x": 5}, {"1.1.1.1:1": {"x": 30}}, "writes")
+    == {"ip": "1.1.1.1:1", "corr": None, "writes": 30},
+      "one-burst sole writer WITH evidence volume -> assigned")
 check(abs(ra["up_gb_win"] - (100 + 200 + 50 + 120)) < 1e-6,
       "upload total in window (negative churn delta clamped out)")
 
@@ -203,6 +206,74 @@ db.commit()
 renters4 = {"window_h": 48, "list": [{"key": "ed25519:" + "ee" * 32}]}
 siastats.APIPOLLER.attach_renter_ips(db.cursor(), renters4)
 check(renters4["list"][0]["write_ip"] is None, "out-of-window renter ignored")
+
+# ------------------------------------------------- attach_neg_ips
+# signed lifecycle anchor: key-signed renewals matched to negotiationHeight
+import time as _time
+db.execute("DELETE FROM life_events")
+TIP_H, TIP_TS = 1000, _time.time()
+KA2 = "ed25519:" + "aa" * 32
+KB2 = "ed25519:" + "bb" * 32
+cs2 = [
+    {"id": "c1", "renterPublicKey": KA2, "negotiationHeight": TIP_H - 6,
+     "status": "active", "filesize": 0, "usage": {}},
+    {"id": "c2", "renterPublicKey": KB2, "negotiationHeight": TIP_H - 200,
+     "status": "active", "filesize": 0, "usage": {}},
+]
+ev_ts = datetime.fromtimestamp(TIP_TS - 6 * 600, timezone.utc) \
+    .strftime("%Y-%m-%dT%H:%M:%SZ")
+db.execute("INSERT INTO life_events VALUES(?,?,?)", (ev_ts, "RenewContract", "9.9.9.9"))
+db.commit()
+r6 = {"window_h": 48, "list": [{"key": KA2}, {"key": KB2}]}
+siastats.APIPOLLER.attach_neg_ips(db.cursor(), r6, cs2, TIP_H, TIP_TS)
+n6 = {x["key"]: x for x in r6["list"]}
+check(n6[KA2]["neg_ips"] == [{"ip": "9.9.9.9", "n": 1}],
+      "signed renewal -> attributed to the renter whose negotiation matches")
+check("neg_ips" not in n6[KB2],
+      "renter with no matching negotiation -> no signed attribution")
+cs3 = cs2 + [{"id": "c3", "renterPublicKey": "ed25519:" + "cc" * 32,
+              "negotiationHeight": TIP_H - 7, "status": "active",
+              "filesize": 0, "usage": {}}]
+r7 = {"window_h": 48, "list": [{"key": KA2}]}
+siastats.APIPOLLER.attach_neg_ips(db.cursor(), r7, cs3, TIP_H, TIP_TS)
+check("neg_ips" not in r7["list"][0],
+      "ambiguous negotiation window -> withheld (never guessed)")
+db.execute("DELETE FROM life_events")
+old_ts = datetime.fromtimestamp(TIP_TS - 5 * 86400, timezone.utc) \
+    .strftime("%Y-%m-%dT%H:%M:%SZ")
+db.execute("INSERT INTO life_events VALUES(?,?,?)", (old_ts, "RenewContract", "8.8.8.8"))
+db.commit()
+r8 = {"window_h": 48, "list": [{"key": KA2}]}
+siastats.APIPOLLER.attach_neg_ips(db.cursor(), r8, cs2, TIP_H, TIP_TS)
+check("neg_ips" not in r8["list"][0],
+      "event 5 days from any negotiation -> no match")
+db.execute("DELETE FROM life_events")
+db.execute("INSERT INTO life_events VALUES(?,?,?)", (ev_ts, "RefreshPartial", "6.6.6.6"))
+db.commit()
+r9 = {"window_h": 48, "list": [{"key": KA2}]}
+siastats.APIPOLLER.attach_neg_ips(db.cursor(), r9, cs2, TIP_H, TIP_TS)
+check("neg_ips" not in r9["list"][0],
+      "RefreshPartial is a revision, not a negotiation -> never matched")
+lb = len(siastats.TAILER.lifebuf)
+siastats.TAILER.bump_rpc("2027-01-02T01:00:00Z", "RenewContract", "7.7.7.7", 0.001)
+siastats.TAILER.bump_rpc("2027-01-02T01:00:01Z", "WriteSector", "7.7.7.7", 0.001)
+check(len(siastats.TAILER.lifebuf) == lb + 1,
+      "bump_rpc captures lifecycle RPCs (and only those) into lifebuf")
+del siastats.TAILER.lifebuf[lb:]
+
+# shared-gateway flag: renter D bursts in the same buckets as renter A and
+# attributes to the SAME writer IP -> both flagged shared; unique writer not
+KD = "ed25519:" + "ff" * 32
+insert_snap(KD, {2: 10 * GB, 5: 10 * GB, 8: 10 * GB, 11: 10 * GB}, {})
+renters5 = {"window_h": 48, "list": [{"key": KA}, {"key": KD}, {"key": KB}]}
+siastats.APIPOLLER.attach_renter_ips(db.cursor(), renters5)
+r5a, r5d, r5b = renters5["list"]
+check(r5a["write_ip"]["ip"] == IP_A and r5a["write_ip"].get("shared") is True,
+      "renter A writer IP flagged shared when another renter uses it")
+check(r5d["write_ip"]["ip"] == IP_A and r5d["write_ip"].get("shared") is True,
+      "renter D attributes to the shared writer, flagged too")
+check(r5b["write_ip"]["ip"] == IP_B and not r5b["write_ip"].get("shared"),
+      "unique writer IP carries no shared flag")
 
 db.close()
 print("\nPASS: %d checks" % ok)

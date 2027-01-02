@@ -62,6 +62,9 @@ KEEP_HOURS = 24 * 365          # trim hourly aggregates older than 1 year
 LAT_BUCKETS = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, float("inf")]
 READ_RPCS = {"ReadSector"}
 WRITE_RPCS = {"WriteSector", "AppendSectors"}
+# key-signed contract lifecycle RPCs — rare, logged with peerAddress,
+# kept raw in life_events for the gateway<->wallet anchor (attach_neg_ips)
+LIFE_RPCS = {"FormContract", "RenewContract", "RefreshPartial"}
 INTERESTING = {
     "hostd", "node started", "shutting down", "shutting down...",
     "new version available", "started RHP4 listener", "started RHP4 QUIC listener",
@@ -117,6 +120,11 @@ def utc_minute_str(minutes_ago):
 
 RENTER_WINDOW_MIN = 48 * 60    # renter<->IP attribution window (peer_min is
                               # trimmed at 49h, so this is the max join span)
+MIN_ATTR_RPC = 25  # evidence floor: a gateway must carry >= this many RPCs
+                   # of one kind in the window to count as attribution
+                   # evidence — a 1-RPC burst coinciding with a renter's
+                   # single delta bucket otherwise scores a fake-high Pearson
+                   # and the label flips refresh-to-refresh
 RENTER_KEEP_MIN = 8 * 24 * 60  # renter_ts retention (tiny table; a week+ of
                               # history costs a few hundred rows per renter)
 
@@ -185,6 +193,9 @@ CREATE TABLE IF NOT EXISTS state_hour(
     earned_rpc TEXT, earned_storage TEXT, earned_ingress TEXT, earned_egress TEXT,
     accounts_active INTEGER, accounts_balance TEXT,
     height INTEGER, peers INTEGER) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS life_events(
+    ts TEXT, rpc TEXT, peer TEXT,
+    PRIMARY KEY(ts, rpc, peer)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS renter_ts(
     minute TEXT, rkey TEXT,
     contracts INTEGER, stored_bytes TEXT, ingress TEXT, egress TEXT,
@@ -256,6 +267,7 @@ class Tailer(threading.Thread):
         self.peermin = {}  # (minute,peer) -> [reads, writes, other]  (windowed peers)
         self.xportbuf = {} # (hour,logger) -> count  (RHP4 transport mix)
         self.notable_q = []
+        self.lifebuf = []      # pending lifecycle-RPC rows (rare)
         self.meta = {}     # pending meta upserts
         # counters
         self.lines = 0
@@ -324,6 +336,14 @@ class Tailer(threading.Thread):
         lvl = obj.get("level", "?")
         lg = obj.get("logger", "-")
         msg = obj.get("msg", "?")
+        if (lvl == "error" and msg == "RPC failed"
+                and "canceled with error code 0" in str(obj.get("error", ""))):
+            # renter slab-race cancels: expected under parallel-read load
+            # (renterd races ReadSector streams across hosts and cancels
+            # the losers — the host is healthy; see pitfall 19). Keep them
+            # visible as WARNINGS so the error counters track real faults
+            # (I/O errors, storage errors) instead of benign cancels.
+            lvl = "warn"
         if msg == "RPC success":
             # reached the slow path because a field failed fast extraction;
             # still belongs in RPC stats, not the events table
@@ -375,6 +395,8 @@ class Tailer(threading.Thread):
                 self.notable_q = self.notable_q[-200:]
 
     def bump_rpc(self, ts, rpc, peer, el, lg="-"):
+        if rpc in LIFE_RPCS:
+            self.lifebuf.append((ts, rpc, peer or "?"))
         h = _hour(ts)
         xk = (h, lg or "?")
         self.xportbuf[xk] = self.xportbuf.get(xk, 0) + 1
@@ -543,6 +565,11 @@ class Tailer(threading.Thread):
                 "ON CONFLICT(hour,logger) DO UPDATE SET count=count+excluded.count",
                 [(k[0], k[1], v) for k, v in self.xportbuf.items()])
             self.xportbuf.clear()
+        if self.lifebuf:
+            cur.executemany(
+                "INSERT OR IGNORE INTO life_events(ts, rpc, peer) VALUES(?,?,?)",
+                self.lifebuf)
+            self.lifebuf.clear()
         if self.notable_q:
             cur.executemany(
                 "INSERT INTO notable(ts,level,logger,msg,detail) VALUES(?,?,?,?,?)",
@@ -814,6 +841,7 @@ class ApiPoller(threading.Thread):
         self._renters = None         # last per-renter rollup (carried between
         #                           contracts polls like _contracts_exp)
         self._renter_rows = []       # pending renter_ts snapshot rows to write
+        self._cs = None              # last full contract list (for attach_neg_ips)
         self._load_rate()
 
     def _load_rate(self):
@@ -1000,7 +1028,12 @@ class ApiPoller(threading.Thread):
             d = per.get(rk)
             if d is None:
                 d = per[rk] = {"n": 0, "bytes": 0, "ing": 0, "egr": 0,
-                               "rev": 0.0, "col": 0.0}
+                               "rev": 0.0, "col": 0.0, "addr": ""}
+            if not d["addr"]:
+                # renter-controlled siacoin address (contract refund output)
+                # — verified ONE stable address per wallet across all
+                # contracts and renewal chains
+                d["addr"] = ((c.get("renterOutput") or {}).get("address")) or ""
             d["n"] += 1
             d["bytes"] += size
             d["ing"] += ing
@@ -1029,6 +1062,7 @@ class ApiPoller(threading.Thread):
                 "egress_sc": round(_sc(d["egr"]), 2),
                 "rev_sc": round(d["rev"], 2),
                 "col_sc": round(d["col"], 2),
+                "addr": d["addr"],
             })
         payload = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                    "window_h": RENTER_WINDOW_MIN // 60, "list": lst}
@@ -1074,17 +1108,37 @@ class ApiPoller(threading.Thread):
             r["up_gb_win"] = round(sum(wd.values()) / 1e9, 1)
             r["write_ip"] = self._best_ip(wd, pw, "writes")
             r["read_ip"] = self._best_ip(ed, prd, "reads")
+        # Shared-gateway flag: big operators run pooled gateways, so one
+        # IP can legitimately carry traffic for SEVERAL renter wallets.
+        # Flag it so the panel reads as 'shared gateway', not as an
+        # attribution contradiction.
+        by_ip = {}
+        for rr in renters.get("list") or []:
+            for kind in ("write_ip", "read_ip"):
+                e = rr.get(kind)
+                if e and e.get("ip"):
+                    by_ip.setdefault(e["ip"], []).append((rr["key"], e))
+        for lst in by_ip.values():
+            if len({k for k, _ in lst}) > 1:
+                for _, e in lst:
+                    e["shared"] = True
 
     @staticmethod
     def _best_ip(deltas, per_ip, kind):
         """Best-matching peer for a renter delta series, or None.
         A single candidate with a zero-variance (constant) series is
         still assigned (marked corr=null downstream as 'sole candidate');
-        with multiple candidates a degenerate series is unattributable."""
+        with multiple candidates a degenerate series is unattributable.
+        Candidates below MIN_ATTR_RPC window RPCs are not evidence at
+        all: a one-burst gateway that happens to land in the renter's
+        single delta bucket scores a spuriously high correlation and the
+        attribution churns between refreshes (seen live: a 1-RPC write
+        winning 'corr 0.88' over gateways carrying thousands of RPCs)."""
         total = sum(deltas.values())
         if not deltas or total <= 0:
             return None
-        cands = {p: ser for p, ser in per_ip.items() if sum(ser.values()) > 0}
+        cands = {p: ser for p, ser in per_ip.items()
+                 if sum(ser.values()) >= MIN_ATTR_RPC}
         if not cands:
             return None
         buckets = sorted(deltas)
@@ -1106,6 +1160,53 @@ class ApiPoller(threading.Thread):
         return {"ip": best,
                 "corr": None if best_corr is None else round(best_corr, 2),
                 kind: sum(cands[best].values())}
+
+    def attach_neg_ips(self, cur, renters, cs, tip_h, tip_ts):
+        """Direct gateway-to-wallet anchor, no correlation: lifecycle RPCs
+        (FormContract / RenewContract / RefreshPartial) are signed by the
+        renter's KEY and hostd logs their peerAddress — match each event
+        to the contract whose negotiationHeight is closest in time.
+        Height-to-clock mapping anchors on the TIP BLOCK's own timestamp
+        (prevTimestamps[-1]) because Sia block timestamps lag wall clock
+        2-4h (median-of-11) — expect hours of slack. A match records only
+        when the runner-up contract is NEG_GAP_S further away (never
+        guessed)."""
+        NEG_TOL_S = 8 * 3600
+        NEG_GAP_S = 8 * 3600
+        if not cs or not tip_h or not tip_ts:
+            return
+        ct = []
+        for c in cs:
+            nh = c.get("negotiationHeight")
+            rk = (c.get("renterPublicKey") or "?").strip()
+            if nh and rk != "?":
+                ct.append((tip_ts - (tip_h - nh) * 600.0, rk))
+        if not ct:
+            return
+        agg = {}
+        for ts, rpc, peer in cur.execute(
+                "SELECT ts, rpc, peer FROM life_events "
+                "WHERE rpc IN ('FormContract', 'RenewContract')"):
+            # RefreshPartial revises an EXISTING contract — it is not a
+            # negotiation and cannot be tied to a negotiationHeight; it
+            # stays stored in life_events but is never matched
+            try:
+                et = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ") \
+                    .replace(tzinfo=timezone.utc).timestamp()
+            except Exception:
+                continue
+            ds = sorted((abs(et - t), rk) for t, rk in ct)
+            if ds[0][0] > NEG_TOL_S:
+                continue
+            if len(ds) > 1 and ds[1][0] < ds[0][0] + NEG_GAP_S:
+                continue  # ambiguous — never guess
+            d = agg.setdefault(ds[0][1], {})
+            d[peer or "?"] = d.get(peer or "?", 0) + 1
+        for r in renters.get("list") or []:
+            a = agg.get(r["key"])
+            if a:
+                r["neg_ips"] = [{"ip": ip, "n": n} for ip, n in
+                                sorted(a.items(), key=lambda kv: -kv[1])[:3]]
 
     def poll_once(self):
         hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
@@ -1216,8 +1317,19 @@ class ApiPoller(threading.Thread):
             try:
                 # one full-list fetch feeds BOTH the expiration histogram
                 # and the per-renter rollup
-                cs = api_call("/v2/contracts", body={"limit": 100000},
-                              timeout=30).get("contracts") or []
+                # the API silently caps a page at 100 rows — page with
+                # limit/offset or the newest renewals are invisible to the
+                # rollup (the fleet crossed 100 contracts on 1-2)
+                cs, _off = [], 0
+                while True:
+                    page = api_call("/v2/contracts",
+                                    body={"limit": 100, "offset": _off},
+                                    timeout=30).get("contracts") or []
+                    cs += page
+                    if len(page) < 100 or _off >= 10000:
+                        break
+                    _off += 100
+                self._cs = cs
                 exp = self.build_contracts_exp(out.get("height", 0), cs)
                 if exp is not None:
                     self._contracts_exp = exp
@@ -1288,6 +1400,14 @@ class ApiPoller(threading.Thread):
                 self.attach_renter_ips(cur, self._renters)
             except Exception as e:
                 self.log("renter IP attribution failed: %r" % e)
+            try:
+                pt = (tip or {}).get("prevTimestamps") or []
+                tip_ts = datetime.strptime(pt[-1], "%Y-%m-%dT%H:%M:%SZ") \
+                    .replace(tzinfo=timezone.utc).timestamp() if pt else None
+                self.attach_neg_ips(cur, self._renters, self._cs,
+                                    out.get("height", 0), tip_ts)
+            except Exception as e:
+                self.log("signed-negotiation attach failed: %r" % e)
         cur.execute("INSERT INTO meta(key, value) VALUES('api_state', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (json.dumps(out),))

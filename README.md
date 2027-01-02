@@ -84,11 +84,15 @@ from hostd's own counters:
   on those contracts so far). Tooltips carry both per day; the chip and
   summary line roll up expiring-in-30-day and active-total collateral and
   revenue alongside the TB figures
-- **Renter concentration & IP attribution** — active contracts rolled up per
-  renter address (`renterPublicKey`): stored TB (blue bar), contract count
-  (purple bar), share of stored data, upload volume over the last 48 h, and
-  ingress/egress revenue per renter. Each renter also gets an attributed
-  **write IP** and **read IP**: hostd logs carry no renter identity, so the
+- **Renter concentration & gateway attribution** — active contracts rolled
+  up per renter address (`renterPublicKey`): stored TB (blue bar), contract
+  count (purple bar), share of stored data, upload volume over the last
+  48 h, and ingress/egress revenue per renter. Each renter also gets an
+  attributed **write gw** and **read gw** (derived by correlating the
+  renter's net upload/download deltas against per-IP write/read RPC
+  counts), a **signed gw** where key-signed contract renewals were observed
+  (direct evidence, not correlation), and the renter's wallet address in
+  the tooltip. Gateways serving multiple renters are tagged `shared gw`.: hostd logs carry no renter identity, so the
   agent time-joins the renter's per-5-minute upload/download deltas (from
   cumulative contract snapshots) against per-IP write/read RPC counts and
   keeps the correlation-scored match (pairs under corr 0.3 are withheld —

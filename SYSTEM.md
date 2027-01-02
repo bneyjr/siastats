@@ -172,7 +172,8 @@ dropped by `max(0, cur-prev)`, and the reset is logged.
 | `notable` | row (ring, last 600) | recent errors/warnings/events feed — **display only** |
 | `vol_hour` | hour × volume | per-volume sector read/write deltas + last fill snapshot |
 | `state_hour` | hour | wallet / earned-revenue history (last sample of each hour) |
-| `renter_ts` | minute × renter | cumulative per-renter snapshot (active contract count, stored bytes, ingress/egress revenue) taken on every contract-list poll; consecutive snapshots give the per-renter upload/download deltas that back the write/read IP attribution; trimmed after 8 days |
+| `renter_ts` | minute × renter | cumulative per-renter snapshot (active contract count, stored bytes, ingress/egress revenue) taken on every contract-list poll; consecutive snapshots give the per-renter upload/download delta
+| `life_events` | ts × rpc × peer | raw key-signed contract lifecycle RPC lines (`FormContract`, `RenewContract`, `RefreshPartial`) with the gateway's peerAddress — the input to the signed-negotiation gateway anchor (`attach_neg_ips`); never trimmed (rare)s that back the write/read IP attribution; trimmed after 8 days |
 
 **Retention** — hourly aggregates (`events`, `rpc`) trimmed after 1 year;
 `lat_min` and `peer_min` after ~49 hours (they only back the 48h windows);

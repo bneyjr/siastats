@@ -4,6 +4,61 @@ All notable changes to siastats are documented here. Format follows
 [keepachangelog.com](https://keepachangelog.com); versions follow
 [SemVer](https://semver.org).
 
+## [1.2.1] - 2027-01-02
+
+### Added
+- **Signed-negotiation gateway anchor (direct evidence, no correlation)** —
+  hostd logs key-signed contract lifecycle RPCs (`FormContract`,
+  `RenewContract`, `RefreshPartial`) with the gateway's `peerAddress`. The
+  tailer now keeps them in a new `life_events` table, and the agent matches
+  each event to the contract whose `negotiationHeight` is closest in time —
+  anchoring the height-to-clock mapping on the TIP BLOCK's own timestamp
+  (`prevTimestamps[-1]`), because Sia block timestamps lag wall clock by
+  2-4h. A match is recorded only when the runner-up contract is 8h+ further
+  away (never guessed), and `RefreshPartial` is never matched (it revises an
+  existing contract — not a negotiation). The Renters panel gains a
+  **signed gw** column + tooltip line. `backfill_life.py` imports history
+  from log archives (idempotent).
+- **Renter wallet addresses** — the contracts payload carries
+  `renterOutput.address`, a renter-controlled siacoin address that is stable
+  per wallet across all contracts and renewal chains. Renter tooltips now
+  read `renter key: ... / wallet address: ...` (labeled, so raw hex never
+  reads as the host's own address).
+- **Shared-gateway flag** — when one gateway IP carries traffic for more
+  than one renter wallet, the panel tags it `shared gw` and the Top-peers
+  annotation lists every renter on that IP instead of overwriting.
+
+### Changed
+- **Attribution evidence floor** — a gateway must carry >= 25 RPCs of a
+  kind in the window to count as attribution evidence at all. Previously a
+  one-burst gateway that coincided with a renter's single delta bucket
+  scored a spuriously high correlation and the label flipped
+  refresh-to-refresh (seen live: a 1-RPC write winning "corr 0.88" over
+  gateways carrying thousands).
+- **Column rename: `write IP` / `read IP` -> `write gw` / `read gw`** — with
+  a panel note explaining that write gw matches the renter's NET stored
+  growth, not gross write volume (a large operator's gross write stream can
+  be ~99% churn and carried by a different, much busier gateway).
+- **Slab-race cancels reclassified as warnings** — `RPC failed` lines whose
+  error is `canceled with error code 0` (renterd racing parallel
+  ReadSector streams and canceling the losers) now count as `warn` instead
+  of `error`, keeping the error counters tracking real faults (I/O, storage
+  errors). `migrate_cancel_warn.py` splits stored history so the fix is
+  immediate instead of decaying over 24h.
+- **Renters panel moved to the bottom** of the dashboard (user preference).
+
+### Fixed
+- **Contracts API pagination** — `/v2/contracts` silently caps a page at
+  100 rows; the agent fetched with `limit: 100000` and was missing the
+  newest contracts once the fleet crossed 100. It now pages with
+  `limit`/`offset`.
+
+### Tests
+- `test_renter_rollup.py` extended to 41 checks (evidence floor, shared-gateway
+  flag, signed-negotiation anchor incl. ambiguity/RefreshPartial guards).
+- New `test_cancel_reclass.py` (5 checks) — covers the cancel reclassification
+  and the `process_line` bytes-vs-str contract.
+
 ## [1.2.0] - 2027-01-01
 
 ### Added
