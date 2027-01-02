@@ -115,6 +115,34 @@ def utc_minute_str(minutes_ago):
     return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M")
 
 
+RENTER_WINDOW_MIN = 48 * 60    # renter<->IP attribution window (peer_min is
+                              # trimmed at 49h, so this is the max join span)
+RENTER_KEEP_MIN = 8 * 24 * 60  # renter_ts retention (tiny table; a week+ of
+                              # history costs a few hundred rows per renter)
+
+
+def bucket5(minute):
+    """'YYYY-MM-DDTHH:MM' -> the containing 5-minute bucket key."""
+    return minute[:14] + "%02d" % (int(minute[14:16]) // 5 * 5)
+
+
+def _pearson(xs, ys):
+    """Pearson correlation over paired series; None for degenerate
+    (constant / too-short) input rather than a division by zero."""
+    n = len(xs)
+    if n < 3:
+        return None
+    mx = sum(xs) / float(n)
+    my = sum(ys) / float(n)
+    dx = [x - mx for x in xs]
+    dy = [y - my for y in ys]
+    sxx = float(sum(v * v for v in dx))
+    syy = float(sum(v * v for v in dy))
+    if sxx <= 0.0 or syy <= 0.0:
+        return None
+    return sum(p * q for p, q in zip(dx, dy)) / ((sxx * syy) ** 0.5)
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS events(
@@ -157,6 +185,10 @@ CREATE TABLE IF NOT EXISTS state_hour(
     earned_rpc TEXT, earned_storage TEXT, earned_ingress TEXT, earned_egress TEXT,
     accounts_active INTEGER, accounts_balance TEXT,
     height INTEGER, peers INTEGER) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS renter_ts(
+    minute TEXT, rkey TEXT,
+    contracts INTEGER, stored_bytes TEXT, ingress TEXT, egress TEXT,
+    PRIMARY KEY(minute, rkey)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_rpc_hour ON rpc(hour);
 CREATE INDEX IF NOT EXISTS idx_events_hour ON events(hour);
 """
@@ -779,6 +811,9 @@ class ApiPoller(threading.Thread):
         self._contracts_exp = None   # last contracts-exp payload (carried
         #                           between polls so the snapshot never
         #                           loses the histogram between refreshes)
+        self._renters = None         # last per-renter rollup (carried between
+        #                           contracts polls like _contracts_exp)
+        self._renter_rows = []       # pending renter_ts snapshot rows to write
         self._load_rate()
 
     def _load_rate(self):
@@ -850,7 +885,7 @@ class ApiPoller(threading.Thread):
             self._wake.wait(API_INTERVAL)
             self._wake.clear()
 
-    def build_contracts_exp(self, tip_height):
+    def build_contracts_exp(self, tip_height, cs):
         """Per-day contract-expiration histogram from the full contract list.
 
         Buckets ACTIVE contracts by estimated expiration DAY. Heights are
@@ -858,15 +893,14 @@ class ApiPoller(threading.Thread):
         live tip and re-anchored on every refresh, so the estimate
         self-corrects (observed drift stays well under a day).
 
-        Renewal status: `renewedFrom` set on an active contract means it is
-        the successor of a previous contract — the renter has renewed at
-        least once already ("renewal chain"). Zero means "first term"; a
+        Renewal status: `renewedFrom` set on an active contract means it
+        is the successor of a previous contract — the renter has renewed
+        at least once already ("renewal chain"). Zero means "first term"; a
         future renewal is not knowable host-side until it happens.
         """
         if not tip_height:
             return None
-        r = api_call("/v2/contracts", body={"limit": 100000}, timeout=30)
-        cs = r.get("contracts") or []
+        cs = cs or []
         now_dt = datetime.now(timezone.utc)
         days = {}
         active_tb = chain_tb = 0.0
@@ -941,6 +975,137 @@ class ApiPoller(threading.Thread):
             out[tag + "_col"] = round(col, 2)
             out[tag + "_rev"] = round(rev, 2)
         return out
+
+    def build_renters(self, cs):
+        """Per-renter rollup from the full contract list, grouped by the
+        TOP-LEVEL renterPublicKey (there is NO nested `renter` object —
+        extracting `.renter.publicKey` buckets every contract into one
+        renter and fakes 100% concentration). Active contracts only;
+        `filesize` is stored bytes; usage.ingress/egress are SC REVENUE
+        in hastings, not byte counts.
+
+        Also returns cumulative per-renter snapshot rows for renter_ts —
+        stored bytes and usage move on every revision, so consecutive
+        snapshots give per-renter upload/download deltas for the IP
+        attribution join in attach_renter_ips()."""
+        per = {}
+        for c in cs:
+            if c.get("status") != "active":
+                continue
+            rk = (c.get("renterPublicKey") or "?").strip()
+            size = int(float(c.get("filesize") or 0))
+            usage = c.get("usage") or {}
+            ing = int(usage.get("ingress") or 0)
+            egr = int(usage.get("egress") or 0)
+            d = per.get(rk)
+            if d is None:
+                d = per[rk] = {"n": 0, "bytes": 0, "ing": 0, "egr": 0,
+                               "rev": 0.0, "col": 0.0}
+            d["n"] += 1
+            d["bytes"] += size
+            d["ing"] += ing
+            d["egr"] += egr
+            d["rev"] += (_sc(usage.get("rpc", 0)) + _sc(usage.get("storage", 0))
+                         + _sc(ing) + _sc(egr))
+            d["col"] += _sc(usage.get("collateral", 0))
+        if not per:
+            return [], None
+        minute = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+        rows = []
+        lst = []
+        total_tb = sum(d["bytes"] for d in per.values()) / 1e12
+        for rk, d in sorted(per.items(), key=lambda kv: -kv[1]["bytes"]):
+            tail = rk.split(":")[-1]
+            rows.append((minute, rk, d["n"], str(d["bytes"]),
+                         str(d["ing"]), str(d["egr"])))
+            lst.append({
+                "key": rk,
+                "short": (tail[:6] + "\u2026" + tail[-4:]) if len(tail) > 12 else rk,
+                "n": d["n"],
+                "tb": round(d["bytes"] / 1e12, 3),
+                "share": (round(100.0 * (d["bytes"] / 1e12) / total_tb, 1)
+                           if total_tb else 0),
+                "ingress_sc": round(_sc(d["ing"]), 2),
+                "egress_sc": round(_sc(d["egr"]), 2),
+                "rev_sc": round(d["rev"], 2),
+                "col_sc": round(d["col"], 2),
+            })
+        payload = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "window_h": RENTER_WINDOW_MIN // 60, "list": lst}
+        return rows, payload
+
+    def attach_renter_ips(self, cur, renters):
+        """Attribute an IP to each renter by time-joining the renter_ts
+        cumulative snapshots against peer_min per-IP minute RPC counts.
+        hostd logs carry NO renter identity (no contractID/renterPublicKey
+        on RPC lines — verified), so the relation is DERIVED: a renter's
+        stored bytes step up as its writer gateway issues WriteSector/
+        AppendSectors RPCs, and its egress revenue steps up as its read
+        gateways issue ReadSector RPCs. Correlating the 5-minute-bucket
+        delta series picks the co-moving IP. Deltas are clamped at >= 0
+        (a contract leaving 'active' drops the cumulative — churn noise,
+        not traffic). Correlation below 0.3, or a degenerate multi-
+        candidate series, gets NO assignment — attribution is never
+        guessed."""
+        cut = utc_minute_str(RENTER_WINDOW_MIN)
+        snaps = {}
+        for minute, rk, sb, egr in cur.execute(
+                "SELECT minute, rkey, stored_bytes, egress FROM renter_ts "
+                "WHERE minute >= ? ORDER BY minute", (cut,)):
+            snaps.setdefault(rk, []).append((minute, int(sb), int(egr)))
+        pw = {}    # peer -> {bucket: writes}
+        prd = {}   # peer -> {bucket: reads}
+        for minute, peer, reads, writes in cur.execute(
+                "SELECT minute, peer, reads, writes FROM peer_min "
+                "WHERE minute >= ?", (cut,)):
+            b = bucket5(minute)
+            pw.setdefault(peer, {}).setdefault(b, 0)
+            pw[peer][b] += writes
+            prd.setdefault(peer, {}).setdefault(b, 0)
+            prd[peer][b] += reads
+        for r in renters.get("list") or []:
+            s = snaps.get(r["key"]) or []
+            wd = {}   # bucket -> stored-bytes delta (upload signal)
+            ed = {}   # bucket -> egress SC delta (download signal)
+            for i in range(1, len(s)):
+                b = bucket5(s[i][0])
+                wd[b] = wd.get(b, 0) + max(0, s[i][1] - s[i - 1][1])
+                ed[b] = ed.get(b, 0) + max(0, s[i][2] - s[i - 1][2])
+            r["up_gb_win"] = round(sum(wd.values()) / 1e9, 1)
+            r["write_ip"] = self._best_ip(wd, pw, "writes")
+            r["read_ip"] = self._best_ip(ed, prd, "reads")
+
+    @staticmethod
+    def _best_ip(deltas, per_ip, kind):
+        """Best-matching peer for a renter delta series, or None.
+        A single candidate with a zero-variance (constant) series is
+        still assigned (marked corr=null downstream as 'sole candidate');
+        with multiple candidates a degenerate series is unattributable."""
+        total = sum(deltas.values())
+        if not deltas or total <= 0:
+            return None
+        cands = {p: ser for p, ser in per_ip.items() if sum(ser.values()) > 0}
+        if not cands:
+            return None
+        buckets = sorted(deltas)
+        best = None
+        best_corr = None
+        for p, ser in cands.items():
+            corr = _pearson([deltas[b] for b in buckets],
+                            [ser.get(b, 0) for b in buckets])
+            if corr is not None and (best_corr is None or corr > best_corr):
+                best, best_corr = p, corr
+        if best is None:
+            if len(cands) == 1:
+                best = next(iter(cands))
+                best_corr = None
+            else:
+                return None
+        elif best_corr < 0.3:
+            return None
+        return {"ip": best,
+                "corr": None if best_corr is None else round(best_corr, 2),
+                kind: sum(cands[best].values())}
 
     def poll_once(self):
         hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
@@ -1049,13 +1214,23 @@ class ApiPoller(threading.Thread):
         if now_t >= self._contracts_next:
             self._contracts_next = now_t + CONTRACTS_INTERVAL
             try:
-                exp = self.build_contracts_exp(out.get("height", 0))
+                # one full-list fetch feeds BOTH the expiration histogram
+                # and the per-renter rollup
+                cs = api_call("/v2/contracts", body={"limit": 100000},
+                              timeout=30).get("contracts") or []
+                exp = self.build_contracts_exp(out.get("height", 0), cs)
                 if exp is not None:
                     self._contracts_exp = exp
+                rows, rollup = self.build_renters(cs)
+                if rollup is not None:
+                    self._renters = rollup
+                    self._renter_rows = rows
             except Exception as e:
-                self.log("contract expiration poll failed: %s" % e)
+                self.log("contract poll failed: %s" % e)
         if self._contracts_exp is not None:
             out["contracts_exp"] = self._contracts_exp
+        if self._renters is not None:
+            out["renters"] = self._renters
 
         db = sqlite3.connect(DB_PATH, timeout=30)
         cur = db.cursor()
@@ -1090,12 +1265,34 @@ class ApiPoller(threading.Thread):
              str(earned.get("ingress", "0")), str(earned.get("egress", "0")),
              out["accounts"]["active"], str(metrics.get("accounts", {}).get("balance", "0")),
              out["height"], out["syncer_peers"]))
+        # per-renter cumulative snapshots — upsert the latest cumulative
+        # value per (minute, renter) and trim beyond the retention window
+        if self._renter_rows:
+            cur.executemany(
+                "INSERT INTO renter_ts(minute, rkey, contracts, "
+                "stored_bytes, ingress, egress) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(minute, rkey) DO UPDATE SET "
+                "contracts=excluded.contracts, "
+                "stored_bytes=excluded.stored_bytes, "
+                "ingress=excluded.ingress, egress=excluded.egress",
+                self._renter_rows)
+            cur.execute("DELETE FROM renter_ts WHERE minute < ?",
+                        (utc_minute_str(RENTER_KEEP_MIN),))
+            self._renter_rows = []
+        # renter<->IP attribution — computed BEFORE the snapshot is
+        # serialized; SELECTs on this connection see the uncommitted
+        # renter_ts rows just written above, so a fresh deploy attributes
+        # on its very first poll
+        if self._renters is not None:
+            try:
+                self.attach_renter_ips(cur, self._renters)
+            except Exception as e:
+                self.log("renter IP attribution failed: %r" % e)
         cur.execute("INSERT INTO meta(key, value) VALUES('api_state', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (json.dumps(out),))
         cur.execute("COMMIT")
         db.close()
-
 
 APIPOLLER = ApiPoller()
 

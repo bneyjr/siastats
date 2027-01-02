@@ -84,6 +84,16 @@ from hostd's own counters:
   on those contracts so far). Tooltips carry both per day; the chip and
   summary line roll up expiring-in-30-day and active-total collateral and
   revenue alongside the TB figures
+- **Renter concentration & IP attribution** — active contracts rolled up per
+  renter address (`renterPublicKey`): stored TB (blue bar), contract count
+  (purple bar), share of stored data, upload volume over the last 48 h, and
+  ingress/egress revenue per renter. Each renter also gets an attributed
+  **write IP** and **read IP**: hostd logs carry no renter identity, so the
+  agent time-joins the renter's per-5-minute upload/download deltas (from
+  cumulative contract snapshots) against per-IP write/read RPC counts and
+  keeps the correlation-scored match (pairs under corr 0.3 are withheld —
+  attribution is never guessed). The Top-peers table shows the reverse map,
+  annotating attributed IPs with the renter they carry traffic for
 - **SC ⇄ USD toggle** — every Sia-coin card (wallet, immature, earned and
   potential revenue, account credits) and the hub fleet cards carry a small
   SC/USD chip: click it to switch that card between siacoin and US dollars.
@@ -222,7 +232,7 @@ restart.
 | `SIASTATS_PORT` | no | `8787` | Dashboard port |
 | `SIASTATS_API_URL` | no | `http://localhost:9980/api` | hostd API base URL |
 | `SIASTATS_API_INTERVAL` | no | `30` | API poll interval (seconds) |
-| `SIASTATS_CONTRACTS_INTERVAL` | no | `300` | Contract expiration histogram refresh interval (seconds) |
+| `SIASTATS_CONTRACTS_INTERVAL` | no | `300` | Contract expiration histogram + renter rollup refresh interval (seconds; one full-list fetch feeds both) |
 | `SIASTATS_RATE_INTERVAL` | no | `900` | SC/USD exchange-rate refresh interval (seconds) |
 | `SIASTATS_HUB_PORT` | no | `8790` | Hub port (hub.py) |
 

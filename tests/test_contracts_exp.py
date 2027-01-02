@@ -65,10 +65,11 @@ def fake_api_call(path, body=None, timeout=10):
 siastats.api_call = fake_api_call
 siastats.datetime = FakeDT
 
+# the full-list fetch lives in poll_once now; build_contracts_exp takes
+# the contract list directly (one fetch feeds the expiration histogram
+# AND the renter rollup)
 p = siastats.ApiPoller()
-out = p.build_contracts_exp(TIP)
-
-assert captured["path"] == "/v2/contracts", captured
+out = p.build_contracts_exp(TIP, FAKE["contracts"])
 assert out["active_n"] == 4, out
 assert abs(out["active_tb"] - 3.5) < 0.01, out
 assert out["chain_n"] == 2, out          # A + the zero-size chain contract
@@ -108,7 +109,7 @@ assert out["next30_n"] == 3, out
 assert abs(out["next30_col"] - 70.0) < 0.001, out
 assert abs(out["next30_rev"] - 3.5) < 0.001, out
 # tip guard
-assert p.build_contracts_exp(0) is None
+assert p.build_contracts_exp(0, FAKE["contracts"]) is None
 # json-serializable (it rides inside api_state)
 json.dumps(out)
 

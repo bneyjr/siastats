@@ -4,6 +4,29 @@ All notable changes to siastats are documented here. Format follows
 [keepachangelog.com](https://keepachangelog.com); versions follow
 [SemVer](https://semver.org).
 
+## [1.2.0] - 2027-01-01
+
+### Added
+- **Renter concentration panel** — active contracts rolled up per renter
+  address (`renterPublicKey`, grouped at the top level — the key is NOT
+  nested under a `renter` object), showing stored TB and contract count per
+  renter as dual bars, plus share of stored data, 48-hour upload volume and
+  per-renter ingress/egress revenue in a detail table.
+- **Renter ↔ IP attribution** — hostd logs carry no renter identity (no
+  `contractID`/`renterPublicKey` on RPC lines), so the agent derives the
+  relation: a cumulative per-renter snapshot table (`renter_ts`, written on
+  every contract-list poll) yields per-5-minute upload/download deltas, which
+  are correlated against per-IP write/read RPC counts from `peer_min`. Each
+  renter gets a correlation-scored **write IP** and **read IP**; matches under
+  corr 0.3 are withheld and degenerate (constant, multi-candidate) series are
+  left unattributed rather than guessed. The Top-peers table annotates
+  attributed IPs with the renter they carry traffic for. On a fresh deploy the
+  panel needs a few hours of traffic before IPs appear (attribution needs at
+  least two cumulative snapshots and non-degenerate traffic).
+- `windows/update-siastats.ps1` now also pulls `page.html` from the lane
+  (guarded the same way as the agent), so one-liner updates ship UI changes
+  too.
+
 ## [1.1.1] - 2026-12-30
 
 ### Fixed

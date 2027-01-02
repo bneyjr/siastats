@@ -152,7 +152,7 @@ dropped by `max(0, cur-prev)`, and the reset is logged.
 | Route | Method | Purpose |
 |---|---|---|
 | `/` | GET | dashboard (`page.html`, `Cache-Control: no-store`) |
-| `/api/summary` | GET | everything the UI needs, built from SQL group-bys — including `lat_win`: per-RPC latency histograms for each window (5m/1h/6h/24h/48h), summed from `lat_min`, and `peer_win`: top peers per window from `peer_min`. Windows ride in the payload rather than a query param so the hub's 5s-cached proxy serves them unchanged |
+| `/api/summary` | GET | everything the UI needs, built from SQL group-bys — including `lat_win`: per-RPC latency histograms for each window (5m/1h/6h/24h/48h), summed from `lat_min`, and `peer_win`: top peers per window from `peer_min`. Windows ride in the payload rather than a query param so the hub's 5s-cached proxy serves them unchanged. The embedded `api` snapshot also carries `renters`: the per-renter rollup (stored TB, contract count, revenue share) with correlation-derived write/read IPs |
 | `/api/alerts/dismiss` | POST | `["<hex id>", ...]` → forwarded to hostd; wakes the poller for an instant refresh |
 | `/api/notable/dismiss` | POST | `{"ids":[..]}` or `{"all":true}` → deletes display-ring rows only |
 | `/healthz` | GET | liveness |
@@ -172,6 +172,7 @@ dropped by `max(0, cur-prev)`, and the reset is logged.
 | `notable` | row (ring, last 600) | recent errors/warnings/events feed — **display only** |
 | `vol_hour` | hour × volume | per-volume sector read/write deltas + last fill snapshot |
 | `state_hour` | hour | wallet / earned-revenue history (last sample of each hour) |
+| `renter_ts` | minute × renter | cumulative per-renter snapshot (active contract count, stored bytes, ingress/egress revenue) taken on every contract-list poll; consecutive snapshots give the per-renter upload/download deltas that back the write/read IP attribution; trimmed after 8 days |
 
 **Retention** — hourly aggregates (`events`, `rpc`) trimmed after 1 year;
 `lat_min` and `peer_min` after ~49 hours (they only back the 48h windows);

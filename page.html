@@ -60,13 +60,14 @@ tr:hover td{background:#1c2129}
 <div class="panel"><h2>RHP4 transport mix &mdash; RPC successes per day, log scale (quic green / siamux blue) <span id="xport-chip" class="chip" style="float:right;margin-left:0">...</span></h2><div id="xport"></div></div>
 <div class="panel"><h2>hostd state &mdash; live API <span id="api-sync" class="chip">...</span></h2><div class="grid" id="state-cards"></div><div class="grid" id="contract-cards" style="display:none;grid-template-columns:repeat(5,1fr);margin-top:10px"></div><div id="alerts"></div></div>
 <div class="panel"><h2>Contract expiration &mdash; stored TB by expiration day <span class="legend" style="background:#3fb950"></span>renewal chain <span class="legend" style="background:#58a6ff"></span>first-term <span id="exp-chip" class="chip" style="float:right;margin-left:0">...</span></h2><div id="exp-hist"><span style="color:var(--dim);font-size:12px">collecting contract data&hellip;</span></div></div>
+<div class="panel"><h2>Renters &mdash; stored TB &amp; contract count by renter address, with attributed IPs <span id="rent-chip" class="chip" style="float:right;margin-left:0">...</span></h2><div id="rent-body"><span style="color:var(--dim);font-size:12px">collecting renter data&hellip;</span></div></div>
 <div class="panel"><h2>Data-store read/write traffic &mdash; sectors per hour (reads blue / writes purple), last 48h</h2><div id="vol-charts" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px"></div>
 <table id="vol-table"><thead><tr><th>volume</th><th class="num">used sectors</th><th class="num">total</th><th class="num">full</th><th class="num">failed reads</th><th class="num">failed writes</th><th>status</th></tr></thead><tbody></tbody></table></div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
 <div class="panel"><h2>Latency distribution</h2><div id="lat"></div></div>
 <div class="panel"><h2>Recent errors, warnings &amp; events <span id="clear-notable" class="dismissall" style="float:right;margin-left:0">clear all</span></h2><table class="notable" id="notable"><thead><tr><th>time</th><th>lvl</th><th>event</th><th></th></tr></thead><tbody></tbody></table></div>
 </div>
-<div class="panel"><h2>Top peers</h2><div id="peer-wins" style="margin-bottom:8px"></div><table id="peers"><thead><tr><th class="sortable" data-key="peer">peer</th><th class="sortable num" data-key="reads">reads</th><th class="sortable num" data-key="writes">writes</th><th class="sortable num" data-key="other">other</th><th class="sortable num" data-key="total">total</th><th class="sortable" data-key="last">last seen</th></tr></thead><tbody></tbody></table></div>
+<div class="panel"><h2>Top peers</h2><div id="peer-wins" style="margin-bottom:8px"></div><table id="peers"><thead><tr><th class="sortable" data-key="peer">peer</th><th class="sortable num" data-key="reads">reads</th><th class="sortable num" data-key="writes">writes</th><th class="sortable num" data-key="other">other</th><th class="sortable num" data-key="total">total</th><th>renter</th><th class="sortable" data-key="last">last seen</th></tr></thead><tbody></tbody></table></div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
 <div class="panel"><h2>RPC types (all time)</h2><table id="rpc"><thead><tr><th>rpc</th><th class="num">count</th><th class="num">avg</th><th class="num">max</th><th></th></tr></thead><tbody></tbody></table></div>
 <div class="panel"><h2>Other log events (all time) <span id="clear-events" class="dismissall" style="float:right;margin-right:4px">clear all</span></h2><table id="events"><thead><tr><th>level</th><th>event</th><th class="num">count</th><th>last seen</th><th></th></tr></thead><tbody></tbody></table></div>
@@ -224,6 +225,45 @@ function render(d){
    cdiv2.innerHTML='<span style="color:var(--dim);font-size:12px">collecting contract data&hellip;</span>';
    cchip.textContent='...';
   }
+  // renters — per-renter stored TB (blue bar) + contract count (purple
+  // bar) + derived write/read IP attribution (correlation-scored; hostd
+  // logs carry no renter identity, see the agent's attach_renter_ips)
+  const rnt=a.renters, rnb=$('rent-body'), rnch=$('rent-chip');
+  window.__renterByIp={};
+  if(rnt&&rnt.list&&rnt.list.length){
+   const rl=rnt.list.slice().sort((x,y)=>y.tb-x.tb);
+   rl.forEach(r=>{
+    if(r.write_ip)window.__renterByIp[r.write_ip.ip]=r.short+' (write)';
+    if(r.read_ip){const rp=r.read_ip.ip;
+     window.__renterByIp[rp]=window.__renterByIp[rp]?window.__renterByIp[rp].replace('write','write+read'):r.short+' (read)';}
+   });
+   const RNW=1000,rnrh=34,rnlab=210,rnpad=RNW-rnlab-140;
+   const rntb=Math.max(0.01,...rl.map(r=>r.tb)),rnct=Math.max(1,...rl.map(r=>r.n));
+   const rnfmt=v=>v>=100?v.toFixed(0):v>=10?v.toFixed(1):v.toFixed(2);
+   const rntip=r=>`${r.key}\nstored ${r.tb.toFixed(2)} TB \u00b7 ${r.n} contracts \u00b7 ${r.share}% of stored\ningress rev ${(+r.ingress_sc).toFixed(2)} SC \u00b7 egress rev ${(+r.egress_sc).toFixed(2)} SC\nuploaded ${r.up_gb_win!=null?r.up_gb_win:'-'} GB over ${rnt.window_h}h\nwrite IP: ${r.write_ip?r.write_ip.ip+(r.write_ip.corr!=null?' (corr '+r.write_ip.corr+')':' (sole writer)'):'not attributed'}\nread IP: ${r.read_ip?r.read_ip.ip+(r.read_ip.corr!=null?' (corr '+r.read_ip.corr+')':' (sole candidate)'):'not attributed'}`;
+   let rsvg=`<svg viewBox="0 0 ${RNW} ${rl.length*rnrh+6}" width="100%" height="${rl.length*rnrh+6}">`;
+   rl.forEach((r,i)=>{
+    const ry=i*rnrh;
+    const rnbw=Math.max(1,rnpad*r.tb/rntb),rncw=Math.max(1,rnpad*r.n/rnct);
+    rsvg+=`<text x="0" y="${ry+14}" fill="#c9d1d9" font-size="12" font-family="monospace"><title>${esc(r.key)}</title>${esc(r.short)}</text>`;
+    rsvg+=`<rect x="${rnlab}" y="${ry+3}" width="${rnbw}" height="10" fill="#58a6ff"><title>${rntip(r)}</title></rect>`;
+    rsvg+=`<rect x="${rnlab}" y="${ry+16}" width="${rncw}" height="7" fill="#a371f7"><title>${rntip(r)}</title></rect>`;
+    rsvg+=`<text x="${rnlab+rnbw+5}" y="${ry+11}" fill="#8b949e" font-size="10">${rnfmt(r.tb)} TB</text>`;
+    rsvg+=`<text x="${rnlab+rncw+5}" y="${ry+23}" fill="#8b949e" font-size="10">${r.n} ct \u00b7 ${r.share}%</text>`;
+   });
+   rsvg+='</svg>';
+   const rnip=(o,sole)=>!o?'<span style="color:var(--dim)">—</span>':`${esc(o.ip)} <span style="color:var(--dim);font-size:10px">${o.corr==null?sole:'corr '+o.corr}</span>`;
+   rnb.innerHTML=rsvg+
+    `<table style="margin-top:8px"><thead><tr><th>renter</th><th class="num">contracts</th><th class="num">stored TB</th><th class="num">share</th><th class="num">up ${rnt.window_h}h GB</th><th>write IP</th><th>read IP</th></tr></thead><tbody>`+
+    rl.map(r=>`<tr><td title="${esc(r.key)}" style="font-family:monospace">${esc(r.short)}</td><td class="num">${r.n}</td><td class="num">${rnfmt(r.tb)}</td><td class="num">${r.share}%</td><td class="num">${r.up_gb_win!=null?r.up_gb_win:'—'}</td><td>${rnip(r.write_ip,'sole writer')}</td><td>${rnip(r.read_ip,'sole cand.')}</td></tr>`).join('')+
+    '</tbody></table>'+
+    `<div style="font-size:11px;color:var(--dim);margin-top:6px">stored TB <span class="legend" style="background:#58a6ff"></span>&nbsp;contracts <span class="legend" style="background:#a371f7"></span>&nbsp;&mdash; hostd logs carry no renter identity: write/read IPs are derived by correlating each renter's upload/download deltas against per-IP write/read RPC counts over ${rnt.window_h}h; matches under corr 0.3 are withheld. A fresh deploy needs a few hours of traffic before IPs appear.</div>`;
+   rnch.className='chip live';
+   rnch.textContent=`${rl.length} renter${rl.length>1?'s':''} \u00b7 top ${rl[0].share}%`;
+  }else{
+   rnb.innerHTML='<span style="color:var(--dim);font-size:12px">collecting renter data&hellip;</span>';
+   rnch.textContent='...';rnch.className='chip';
+  }
   $('state-cards').innerHTML=cards2.map(c=>card(c[0],c[1])).join('');
   $('state-cards').querySelectorAll('.curbtn').forEach(el=>el.onclick=()=>{
    const st=curState();st[el.dataset.cur]=st[el.dataset.cur]==='usd'?'sc':'usd';
@@ -370,7 +410,7 @@ function renderPeers(){
  const pAll=window.__peerw==='all';
  $('peers').querySelector('tbody').innerHTML=PP.map(p=>{
   const t=p.reads+p.writes+p.other,w=Math.min(100,100*t/mx);
-  return `<tr><td>${esc(p.peer)}</td><td class="num">${fmt(p.reads)}</td><td class="num">${fmt(p.writes)}</td><td class="num">${fmt(p.other)}</td><td class="num">${fmt(t)}<div class="bar" style="width:${w}%;display:block"></div></td><td>${pAll?esc(p.last_seen):''}</td></tr>`}).join('');
+  return `<tr><td>${esc(p.peer)}</td><td class="num">${fmt(p.reads)}</td><td class="num">${fmt(p.writes)}</td><td class="num">${fmt(p.other)}</td><td class="num">${fmt(t)}<div class="bar" style="width:${w}%;display:block"></div></td><td style="font-family:monospace;font-size:11px;color:var(--dim)">${esc((window.__renterByIp||{})[p.peer]||'')}</td><td>${pAll?esc(p.last_seen):''}</td></tr>`}).join('');
  document.querySelectorAll('#peers th.sortable').forEach(th=>{
   if(th.__base===undefined)th.__base=th.textContent;
   th.textContent=th.__base;
